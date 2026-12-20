@@ -20,6 +20,8 @@
 #include<vector>
 
 namespace cv {
+bool operator==(const cv::KeyPoint& lhs, const cv::KeyPoint& rhs);
+
 bool operator==(const cv::KeyPoint& lhs, const cv::KeyPoint& rhs)
 {
     return lhs.angle == rhs.angle && lhs.class_id == rhs.class_id &&

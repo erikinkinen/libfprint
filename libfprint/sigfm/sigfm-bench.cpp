@@ -1033,7 +1033,7 @@ int main(int argc, char** argv)
     const bool keep_trials = !o.scores.empty() || !o.export_dir.empty();
     std::vector<Trial> trials;
     std::vector<int> gen_scores, imp_scores;
-    long genuine_n = 0, genuine_hit = 0, impostor_n = 0, impostor_hit = 0;
+    long genuine_n = 0, genuine_hit = 0, impostor_n = 0;
     long failed_trials = 0;
     long long cmp_count = 0;
     long trial_id = 0;
@@ -1097,8 +1097,6 @@ int main(int argc, char** argv)
                 else {
                     impostor_n++;
                     imp_scores.push_back(best);
-                    if (best >= o.threshold)
-                        impostor_hit++;
                 }
             }
 
