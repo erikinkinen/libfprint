@@ -2270,7 +2270,11 @@ fpi_device_identify_report (FpDevice *device,
     }
   else
     {
+      /* A fresh SIGFM scan can match one sample in a multi-stage
+       * enrollment without being identical to the whole template. */
       if (match && print && fpi_print_get_type (print) != FPI_PRINT_NBIS &&
+          !(fpi_print_get_type (match) == FPI_PRINT_SIGFM &&
+            fpi_print_get_type (print) == FPI_PRINT_SIGFM) &&
           !g_ptr_array_find_with_equal_func (data->gallery, print,
                                              (GEqualFunc) fp_print_equal, NULL))
         {

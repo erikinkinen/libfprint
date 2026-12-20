@@ -545,7 +545,8 @@ def worker_main(job_path, out_path):
 
         def verify_cb(source, res, *rest):
             try:
-                state['match'], _ = source.verify_finish(res)
+                state['match'], scanned = source.verify_finish(res)
+                state['has_scan'] = scanned is not None
             except GLib.Error as e:
                 state['error'] = e.message
             state['done'] = True
@@ -554,6 +555,8 @@ def worker_main(job_path, out_path):
         wait_for_finger_needed()
         send_image(name)
         iterate_until(lambda: state['done'], 'verify to finish')
+        if state['match'] and not state['has_scan']:
+            raise Failure('successful virtual image verification lost the scanned print')
         offset, lines = log_tail(offset)
         return state, offset, lines
 
