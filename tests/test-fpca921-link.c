@@ -821,7 +821,7 @@ check_capture (FpDevice *device, Fixture *fixture, GCancellable *cancel)
   else
     {
       guint timeout_ms = fixture->mode >= CAPTURE_RELEASE_TRAILING_TLS &&
-                         fixture->mode != CAPTURE_TRAILING_AFTER_RELEASE ? 0 : 2000;
+                         fixture->mode != CAPTURE_TRAILING_AFTER_RELEASE ? 0 : test_io_timeout_ms ();
       if (fixture->mode == CAPTURE_INTERACTIVE_CANCEL_TOUCH)
         {
           fixture->expect_interactive = TRUE;
@@ -838,6 +838,9 @@ check_capture (FpDevice *device, Fixture *fixture, GCancellable *cancel)
         {
           fixture->expect_interactive = TRUE;
         }
+
+      if (timeout_ms > 0 && g_getenv ("UNDER_VALGRIND"))
+        g_assert_cmpuint (timeout_ms, ==, test_io_timeout_ms ());
 
       a921_acquire_image_async (device, fixture->link, timeout_ms, cancel, image_ready, fixture);
       g_main_loop_run (fixture->loop);
