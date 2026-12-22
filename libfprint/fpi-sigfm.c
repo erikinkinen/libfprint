@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
- * SIGFM (local-feature + rigid 2D geometric consensus) matcher for small sensors
+ * SIGFM (RSD-256 Ridge-Steered Centrosymmetric Descriptor + rigid 2D
+ * orientation-consistent geometric consensus) matcher for small sensors
  * Copyright (C) 2026 Denis Yakovlev
  *
  * This library is free software; you can redistribute it and/or
@@ -24,16 +25,24 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SIGFM_BORDER_MARGIN 11
+#define SIGFM_BORDER_MARGIN 8
 #define SIGFM_FG_THRESHOLD 245
-#define SIGFM_FG_ERODE_R 4
+#define SIGFM_FG_ERODE_R 3
 #define SIGFM_NORM_R 7
-#define SIGFM_CORNER_THRESH 100.0f
-#define SIGFM_BRIEF_BITS 256
-#define SIGFM_BRIEF_MAX_DIST 62
-#define SIGFM_INLIER_DIST_SQ 9.0f
-#define SIGFM_MAX_ROT_RAD 0.62f
+#define SIGFM_CORNER_THRESH 55.0f
+#define SIGFM_ORIENT_R 7
+#define SIGFM_ORIENT_SIGMA 3.5f
+#define SIGFM_HALF_BITS 128
+#define SIGFM_BRIEF_MAX_DIST 60
+#define SIGFM_DIST_INF 999
+#define SIGFM_MIN_PAIR_BASELINE 7.0f
+#define SIGFM_PAIR_LEN_REL_TOL 0.12f
+#define SIGFM_PAIR_LEN_MIN_TOL 2.2f
+#define SIGFM_PAIR_ANGLE_TOL 0.30f
+#define SIGFM_POSE_ANGLE_TOL 0.28f
+#define SIGFM_INLIER_DIST_SQ 11.0f
 #define SIGFM_SERIAL_MAGIC "SFM2"
+#define SIGFM_SERIAL_VERSION 1
 #define SIGFM_SERIAL_HDR_LEN 8
 #define SIGFM_SERIAL_KP_LEN 40
 
@@ -53,9 +62,37 @@ typedef struct
 {
   guint16 p_idx;
   guint16 q_idx;
+  guint16 dist;
+  gfloat  dphi;
 } TentativeMatch;
 
-static BriefPair brief_pairs[SIGFM_BRIEF_BITS];
+typedef struct
+{
+  guint16 d1;
+  guint16 d2;
+  guint16 idx1;
+  guint16 idx2;
+} Top2Match;
+
+static inline void
+update_top2 (Top2Match *top, guint16 idx, guint16 dist)
+{
+  if (dist < top->d1)
+    {
+      top->d2 = top->d1;
+      top->idx2 = top->idx1;
+      top->d1 = dist;
+      top->idx1 = idx;
+    }
+  else if (dist < top->d2)
+    {
+      top->d2 = dist;
+      top->idx2 = idx;
+    }
+}
+
+static BriefPair brief_pairs[SIGFM_HALF_BITS];
+static gfloat orient_weights[2 * SIGFM_ORIENT_R + 1][2 * SIGFM_ORIENT_R + 1];
 static gsize brief_pairs_init = 0;
 
 static guint64
@@ -88,23 +125,23 @@ rand_gauss (guint64 *state, gfloat sigma)
 }
 
 static void
-ensure_brief_pairs (void)
+ensure_descriptor_tables (void)
 {
   if (g_once_init_enter (&brief_pairs_init))
     {
       guint64 rng = G_GUINT64_CONSTANT (0x516F12349E3779B9);
       gint count = 0;
 
-      while (count < SIGFM_BRIEF_BITS)
+      while (count < SIGFM_HALF_BITS)
         {
           gfloat x1 = rand_gauss (&rng, 4.0f);
           gfloat y1 = rand_gauss (&rng, 4.0f);
           gfloat x2 = rand_gauss (&rng, 4.0f);
           gfloat y2 = rand_gauss (&rng, 4.0f);
 
-          if (x1 * x1 + y1 * y1 <= 100.0f &&
-              x2 * x2 + y2 * y2 <= 100.0f &&
-              (x1 - x2) * (x1 - x2) + (y1 - y2) * (y1 - y2) >= 4.0f)
+          if (x1 * x1 + y1 * y1 <= 64.0f &&
+              x2 * x2 + y2 * y2 <= 64.0f &&
+              (x1 - x2) * (x1 - x2) + (y1 - y2) * (y1 - y2) >= 6.25f)
             {
               brief_pairs[count].x1 = x1;
               brief_pairs[count].y1 = y1;
@@ -113,8 +150,43 @@ ensure_brief_pairs (void)
               count++;
             }
         }
+
+      for (gint dy = -SIGFM_ORIENT_R; dy <= SIGFM_ORIENT_R; dy++)
+        {
+          for (gint dx = -SIGFM_ORIENT_R; dx <= SIGFM_ORIENT_R; dx++)
+            {
+              gint r2 = dx * dx + dy * dy;
+              gfloat w = 0.0f;
+
+              if (r2 <= SIGFM_ORIENT_R * SIGFM_ORIENT_R)
+                w = expf (-(gfloat) r2 / (2.0f * SIGFM_ORIENT_SIGMA * SIGFM_ORIENT_SIGMA));
+
+              orient_weights[dy + SIGFM_ORIENT_R][dx + SIGFM_ORIENT_R] = w;
+            }
+        }
+
       g_once_init_leave (&brief_pairs_init, 1);
     }
+}
+
+static inline gfloat
+sample_bilinear (const gfloat *img, gint w, gint h, gfloat fx, gfloat fy)
+{
+  if (w <= 1 || h <= 1 || !isfinite (fx) || !isfinite (fy))
+    return (w > 0 && h > 0) ? img[0] : 0.0f;
+
+  fx = CLAMP (fx, 0.0f, (gfloat) (w - 1));
+  fy = CLAMP (fy, 0.0f, (gfloat) (h - 1));
+
+  gint x0 = CLAMP ((gint) floorf (fx), 0, w - 2);
+  gint y0 = CLAMP ((gint) floorf (fy), 0, h - 2);
+  gfloat ax = fx - (gfloat) x0;
+  gfloat ay = fy - (gfloat) y0;
+
+  gfloat top = (1.0f - ax) * img[y0 * w + x0] + ax * img[y0 * w + x0 + 1];
+  gfloat bot = (1.0f - ax) * img[(y0 + 1) * w + x0] + ax * img[(y0 + 1) * w + x0 + 1];
+
+  return (1.0f - ay) * top + ay * bot;
 }
 
 static void
@@ -210,6 +282,27 @@ cmp_candidate_desc (const void *a, const void *b)
   return 0;
 }
 
+static int
+cmp_match_asc (const void *a, const void *b)
+{
+  const TentativeMatch *ma = a;
+  const TentativeMatch *mb = b;
+
+  if (ma->dist != mb->dist)
+    return (int) ma->dist - (int) mb->dist;
+  if (ma->p_idx != mb->p_idx)
+    return (int) ma->p_idx - (int) mb->p_idx;
+  return (int) ma->q_idx - (int) mb->q_idx;
+}
+
+static inline gfloat
+wrap_angle_pi (gfloat angle)
+{
+  if (!isfinite (angle))
+    return 0.0f;
+  return remainderf (angle, 2.0f * (gfloat) G_PI);
+}
+
 gboolean
 fpi_sigfm_check_placement (const guint8 *pixels,
                            gint          width,
@@ -257,10 +350,10 @@ fpi_sigfm_extract (const guint8 *pixels,
                    gint          width,
                    gint          height)
 {
-  if (!pixels || width < 32 || height < 32)
+  if (!pixels || width < 32 || height < 32 || width > G_MAXINT16 || height > G_MAXINT16)
     return NULL;
 
-  ensure_brief_pairs ();
+  ensure_descriptor_tables ();
 
   gsize npix = (gsize) width * (gsize) height;
   g_autofree guint8 *valid = g_new0 (guint8, npix);
@@ -268,6 +361,7 @@ fpi_sigfm_extract (const guint8 *pixels,
   g_autofree gfloat *sm = g_new (gfloat, npix);
   g_autofree gfloat *norm_raw = g_new (gfloat, npix);
   g_autofree gfloat *norm = g_new (gfloat, npix);
+  g_autofree gfloat *desc_img = g_new (gfloat, npix);
   g_autofree gfloat *gx = g_new0 (gfloat, npix);
   g_autofree gfloat *gy = g_new0 (gfloat, npix);
   g_autofree gfloat *resp = g_new0 (gfloat, npix);
@@ -294,6 +388,7 @@ fpi_sigfm_extract (const guint8 *pixels,
   blur3x3 (raw_f, sm, width, height);
   local_normalize (sm, norm_raw, width, height);
   blur3x3 (norm_raw, norm, width, height);
+  blur3x3 (norm, desc_img, width, height);
 
   for (gint y = 1; y < height - 1; y++)
     {
@@ -374,25 +469,50 @@ fpi_sigfm_extract (const guint8 *pixels,
       FpiSigfmKeypoint *kp = &frame->kps[i];
       gint x = cand->x;
       gint y = cand->y;
+      gfloat j_diff = 0.0f;
+      gfloat j_cross = 0.0f;
+
+      for (gint dy = -SIGFM_ORIENT_R; dy <= SIGFM_ORIENT_R; dy++)
+        {
+          for (gint dx = -SIGFM_ORIENT_R; dx <= SIGFM_ORIENT_R; dx++)
+            {
+              gfloat w = orient_weights[dy + SIGFM_ORIENT_R][dx + SIGFM_ORIENT_R];
+              if (w == 0.0f)
+                continue;
+
+              gint idx = (y + dy) * width + (x + dx);
+              gfloat ix = gx[idx];
+              gfloat iy = gy[idx];
+              j_diff += w * (ix * ix - iy * iy);
+              j_cross += w * (2.0f * ix * iy);
+            }
+        }
+
+      gfloat angle = 0.5f * atan2f (j_cross, j_diff);
+      gfloat c = cosf (angle);
+      gfloat s = sinf (angle);
 
       kp->x = cand->x;
       kp->y = cand->y;
-      kp->angle = 0.0f;
+      kp->angle = angle;
 
-      for (gint b = 0; b < SIGFM_BRIEF_BITS; b++)
+      for (gint b = 0; b < SIGFM_HALF_BITS; b++)
         {
-          gint rx1 = (gint) lroundf ((gfloat) x + brief_pairs[b].x1);
-          gint ry1 = (gint) lroundf ((gfloat) y + brief_pairs[b].y1);
-          gint rx2 = (gint) lroundf ((gfloat) x + brief_pairs[b].x2);
-          gint ry2 = (gint) lroundf ((gfloat) y + brief_pairs[b].y2);
+          gfloat dx1 = c * brief_pairs[b].x1 - s * brief_pairs[b].y1;
+          gfloat dy1 = s * brief_pairs[b].x1 + c * brief_pairs[b].y1;
+          gfloat dx2 = c * brief_pairs[b].x2 - s * brief_pairs[b].y2;
+          gfloat dy2 = s * brief_pairs[b].x2 + c * brief_pairs[b].y2;
 
-          rx1 = CLAMP (rx1, 0, width - 1);
-          ry1 = CLAMP (ry1, 0, height - 1);
-          rx2 = CLAMP (rx2, 0, width - 1);
-          ry2 = CLAMP (ry2, 0, height - 1);
-
-          if (norm[ry1 * width + rx1] < norm[ry2 * width + rx2])
+          gfloat v1_pos = sample_bilinear (desc_img, width, height, (gfloat) x + dx1, (gfloat) y + dy1);
+          gfloat v2_pos = sample_bilinear (desc_img, width, height, (gfloat) x + dx2, (gfloat) y + dy2);
+          if (v1_pos < v2_pos)
             kp->desc[b >> 6] |= G_GUINT64_CONSTANT (1) << (b & 63);
+
+          gint b2 = b + SIGFM_HALF_BITS;
+          gfloat v1_neg = sample_bilinear (desc_img, width, height, (gfloat) x - dx1, (gfloat) y - dy1);
+          gfloat v2_neg = sample_bilinear (desc_img, width, height, (gfloat) x - dx2, (gfloat) y - dy2);
+          if (v1_neg < v2_neg)
+            kp->desc[b2 >> 6] |= G_GUINT64_CONSTANT (1) << (b2 & 63);
         }
     }
 
@@ -436,12 +556,184 @@ fpi_sigfm_frame_equal (const FpiSigfmFrame *a,
 }
 
 static inline gint
-hamming256 (const guint64 a[4], const guint64 b[4])
+hamming256_same (const guint64 a[4], const guint64 b[4])
 {
   return __builtin_popcountll (a[0] ^ b[0]) +
          __builtin_popcountll (a[1] ^ b[1]) +
          __builtin_popcountll (a[2] ^ b[2]) +
          __builtin_popcountll (a[3] ^ b[3]);
+}
+
+static inline gint
+hamming256_flip (const guint64 a[4], const guint64 b[4])
+{
+  return __builtin_popcountll (a[0] ^ b[2]) +
+         __builtin_popcountll (a[1] ^ b[3]) +
+         __builtin_popcountll (a[2] ^ b[0]) +
+         __builtin_popcountll (a[3] ^ b[1]);
+}
+
+static guint16
+collect_tentative_matches (const FpiSigfmFrame *probe,
+                           const FpiSigfmFrame *enrolled,
+                           TentativeMatch       matches[2 * FPI_SIGFM_MAX_KEYPOINTS])
+{
+  guint16 p_count = probe->count;
+  guint16 q_count = enrolled->count;
+  gsize mat_len = (gsize) p_count * (gsize) q_count;
+  g_autofree guint16 *d_mat = g_new (guint16, mat_len);
+  g_autofree guint8 *flip_mat = g_new (guint8, mat_len);
+
+  Top2Match p_top[FPI_SIGFM_MAX_KEYPOINTS];
+  Top2Match q_top[FPI_SIGFM_MAX_KEYPOINTS];
+
+  for (guint16 i = 0; i < p_count; i++)
+    {
+      p_top[i].d1 = SIGFM_DIST_INF;
+      p_top[i].d2 = SIGFM_DIST_INF;
+      p_top[i].idx1 = G_MAXUINT16;
+      p_top[i].idx2 = G_MAXUINT16;
+    }
+  for (guint16 j = 0; j < q_count; j++)
+    {
+      q_top[j].d1 = SIGFM_DIST_INF;
+      q_top[j].d2 = SIGFM_DIST_INF;
+      q_top[j].idx1 = G_MAXUINT16;
+      q_top[j].idx2 = G_MAXUINT16;
+    }
+
+  for (guint16 i = 0; i < p_count; i++)
+    {
+      gsize row = (gsize) i * (gsize) q_count;
+
+      for (guint16 j = 0; j < q_count; j++)
+        {
+          gint d_same = hamming256_same (probe->kps[i].desc, enrolled->kps[j].desc);
+          gint d_flip = hamming256_flip (probe->kps[i].desc, enrolled->kps[j].desc);
+          guint8 flipped = d_flip < d_same ? 1 : 0;
+          guint16 d = (guint16) (flipped ? d_flip : d_same);
+
+          d_mat[row + j] = d;
+          flip_mat[row + j] = flipped;
+
+          update_top2 (&p_top[i], j, d);
+          update_top2 (&q_top[j], i, d);
+        }
+    }
+
+  guint16 n_matches = 0;
+
+  for (guint16 i = 0; i < p_count; i++)
+    {
+      guint16 cands_j[2] = { p_top[i].idx1, p_top[i].idx2 };
+      gsize row = (gsize) i * (gsize) q_count;
+
+      for (gint t = 0; t < 2; t++)
+        {
+          guint16 j = cands_j[t];
+          if (j == G_MAXUINT16)
+            continue;
+          if (t == 1 && j == p_top[i].idx1)
+            continue;
+          guint16 d = d_mat[row + j];
+          if (d > SIGFM_BRIEF_MAX_DIST)
+            continue;
+          if (q_top[j].idx1 != i && q_top[j].idx2 != i)
+            continue;
+
+          gfloat q_ang = enrolled->kps[j].angle + (flip_mat[row + j] ? (gfloat) G_PI : 0.0f);
+          matches[n_matches].p_idx = i;
+          matches[n_matches].q_idx = j;
+          matches[n_matches].dist = d;
+          matches[n_matches].dphi = wrap_angle_pi (q_ang - probe->kps[i].angle);
+          n_matches++;
+        }
+    }
+
+  if (n_matches >= 2)
+    qsort (matches, n_matches, sizeof (TentativeMatch), cmp_match_asc);
+
+  return n_matches;
+}
+
+static gint
+count_pose_inliers (const FpiSigfmFrame  *probe,
+                    const FpiSigfmFrame  *enrolled,
+                    const TentativeMatch *matches,
+                    guint16               n_matches,
+                    guint16               idx_a,
+                    guint16               idx_b)
+{
+  if (matches[idx_a].p_idx == matches[idx_b].p_idx ||
+      matches[idx_a].q_idx == matches[idx_b].q_idx)
+    return 0;
+
+  gfloat dphia = matches[idx_a].dphi;
+  gfloat dphib = matches[idx_b].dphi;
+  if (fabsf (wrap_angle_pi (dphia - dphib)) > SIGFM_PAIR_ANGLE_TOL)
+    return 0;
+
+  const FpiSigfmKeypoint *pa = &probe->kps[matches[idx_a].p_idx];
+  const FpiSigfmKeypoint *qa = &enrolled->kps[matches[idx_a].q_idx];
+  const FpiSigfmKeypoint *pb = &probe->kps[matches[idx_b].p_idx];
+  const FpiSigfmKeypoint *qb = &enrolled->kps[matches[idx_b].q_idx];
+
+  gfloat dx1 = (gfloat) (pb->x - pa->x);
+  gfloat dy1 = (gfloat) (pb->y - pa->y);
+  gfloat dx2 = (gfloat) (qb->x - qa->x);
+  gfloat dy2 = (gfloat) (qb->y - qa->y);
+
+  gfloat l1 = hypotf (dx1, dy1);
+  gfloat l2 = hypotf (dx2, dy2);
+  if (l1 < SIGFM_MIN_PAIR_BASELINE || l2 < SIGFM_MIN_PAIR_BASELINE)
+    return 0;
+
+  gfloat lmax = l1 > l2 ? l1 : l2;
+  gfloat tol = MAX (SIGFM_PAIR_LEN_MIN_TOL, SIGFM_PAIR_LEN_REL_TOL * lmax);
+  if (fabsf (l1 - l2) > tol)
+    return 0;
+
+  gfloat dth = atan2f (dx1 * dy2 - dy1 * dx2, dx1 * dx2 + dy1 * dy2);
+  if (fabsf (wrap_angle_pi (dth - dphia)) > SIGFM_POSE_ANGLE_TOL ||
+      fabsf (wrap_angle_pi (dth - dphib)) > SIGFM_POSE_ANGLE_TOL)
+    return 0;
+
+  gfloat c = cosf (dth);
+  gfloat s = sinf (dth);
+  gfloat tx = (gfloat) qa->x - (c * (gfloat) pa->x - s * (gfloat) pa->y);
+  gfloat ty = (gfloat) qa->y - (s * (gfloat) pa->x + c * (gfloat) pa->y);
+
+  gboolean used_p[FPI_SIGFM_MAX_KEYPOINTS] = { FALSE };
+  gboolean used_q[FPI_SIGFM_MAX_KEYPOINTS] = { FALSE };
+  gint inliers = 0;
+
+  for (guint16 k = 0; k < n_matches; k++)
+    {
+      guint16 pi = matches[k].p_idx;
+      guint16 qi = matches[k].q_idx;
+      if (used_p[pi] || used_q[qi])
+        continue;
+
+      if (fabsf (wrap_angle_pi (dth - matches[k].dphi)) > SIGFM_POSE_ANGLE_TOL)
+        continue;
+
+      const FpiSigfmKeypoint *pk = &probe->kps[pi];
+      const FpiSigfmKeypoint *qk = &enrolled->kps[qi];
+
+      gfloat px = c * (gfloat) pk->x - s * (gfloat) pk->y + tx;
+      gfloat py = s * (gfloat) pk->x + c * (gfloat) pk->y + ty;
+      gfloat ex = px - (gfloat) qk->x;
+      gfloat ey = py - (gfloat) qk->y;
+
+      if (ex * ex + ey * ey <= SIGFM_INLIER_DIST_SQ)
+        {
+          used_p[pi] = TRUE;
+          used_q[qi] = TRUE;
+          inliers++;
+        }
+    }
+
+  return inliers;
 }
 
 gint
@@ -455,52 +747,8 @@ fpi_sigfm_match (const FpiSigfmFrame *probe,
       enrolled->count > FPI_SIGFM_MAX_KEYPOINTS)
     return 0;
 
-  TentativeMatch matches[FPI_SIGFM_MAX_KEYPOINTS];
-  guint16 n_matches = 0;
-  gint p_best_d[FPI_SIGFM_MAX_KEYPOINTS];
-  guint16 p_best_j[FPI_SIGFM_MAX_KEYPOINTS];
-  gint q_best_d[FPI_SIGFM_MAX_KEYPOINTS];
-  guint16 q_best_i[FPI_SIGFM_MAX_KEYPOINTS];
-
-  for (guint16 i = 0; i < probe->count; i++)
-    {
-      p_best_d[i] = 999;
-      p_best_j[i] = 0;
-    }
-  for (guint16 j = 0; j < enrolled->count; j++)
-    {
-      q_best_d[j] = 999;
-      q_best_i[j] = 0;
-    }
-
-  for (guint16 i = 0; i < probe->count; i++)
-    {
-      for (guint16 j = 0; j < enrolled->count; j++)
-        {
-          gint d = hamming256 (probe->kps[i].desc, enrolled->kps[j].desc);
-          if (d < p_best_d[i])
-            {
-              p_best_d[i] = d;
-              p_best_j[i] = j;
-            }
-          if (d < q_best_d[j])
-            {
-              q_best_d[j] = d;
-              q_best_i[j] = i;
-            }
-        }
-    }
-
-  for (guint16 i = 0; i < probe->count; i++)
-    {
-      guint16 j = p_best_j[i];
-      if (p_best_d[i] <= SIGFM_BRIEF_MAX_DIST && q_best_i[j] == i)
-        {
-          matches[n_matches].p_idx = i;
-          matches[n_matches].q_idx = j;
-          n_matches++;
-        }
-    }
+  TentativeMatch matches[2 * FPI_SIGFM_MAX_KEYPOINTS];
+  guint16 n_matches = collect_tentative_matches (probe, enrolled, matches);
 
   if (n_matches < 2)
     return 0;
@@ -509,71 +757,9 @@ fpi_sigfm_match (const FpiSigfmFrame *probe,
 
   for (guint16 i = 0; i < n_matches; i++)
     {
-      const FpiSigfmKeypoint *pa = &probe->kps[matches[i].p_idx];
-      const FpiSigfmKeypoint *qa = &enrolled->kps[matches[i].q_idx];
-
       for (guint16 j = i + 1; j < n_matches; j++)
         {
-          if (matches[i].p_idx == matches[j].p_idx ||
-              matches[i].q_idx == matches[j].q_idx)
-            continue;
-
-          const FpiSigfmKeypoint *pb = &probe->kps[matches[j].p_idx];
-          const FpiSigfmKeypoint *qb = &enrolled->kps[matches[j].q_idx];
-
-          gfloat dx1 = (gfloat) (pb->x - pa->x);
-          gfloat dy1 = (gfloat) (pb->y - pa->y);
-          gfloat dx2 = (gfloat) (qb->x - qa->x);
-          gfloat dy2 = (gfloat) (qb->y - qa->y);
-
-          gfloat l1 = hypotf (dx1, dy1);
-          gfloat l2 = hypotf (dx2, dy2);
-          if (l1 < 8.0f || l2 < 8.0f)
-            continue;
-
-          gfloat lmax = l1 > l2 ? l1 : l2;
-          gfloat tol = 0.10f * lmax;
-          if (tol < 2.0f)
-            tol = 2.0f;
-          if (fabsf (l1 - l2) > tol)
-            continue;
-
-          gfloat dth = atan2f (dx1 * dy2 - dy1 * dx2, dx1 * dx2 + dy1 * dy2);
-          if (fabsf (dth) > SIGFM_MAX_ROT_RAD)
-            continue;
-
-          gfloat c = cosf (dth);
-          gfloat s = sinf (dth);
-          gfloat tx = (gfloat) qa->x - (c * (gfloat) pa->x - s * (gfloat) pa->y);
-          gfloat ty = (gfloat) qa->y - (s * (gfloat) pa->x + c * (gfloat) pa->y);
-
-          gboolean used_p[FPI_SIGFM_MAX_KEYPOINTS] = { FALSE };
-          gboolean used_q[FPI_SIGFM_MAX_KEYPOINTS] = { FALSE };
-          gint inliers = 0;
-
-          for (guint16 k = 0; k < n_matches; k++)
-            {
-              guint16 pi = matches[k].p_idx;
-              guint16 qi = matches[k].q_idx;
-              if (used_p[pi] || used_q[qi])
-                continue;
-
-              const FpiSigfmKeypoint *pk = &probe->kps[pi];
-              const FpiSigfmKeypoint *qk = &enrolled->kps[qi];
-
-              gfloat px = c * (gfloat) pk->x - s * (gfloat) pk->y + tx;
-              gfloat py = s * (gfloat) pk->x + c * (gfloat) pk->y + ty;
-              gfloat ex = px - (gfloat) qk->x;
-              gfloat ey = py - (gfloat) qk->y;
-
-              if (ex * ex + ey * ey <= SIGFM_INLIER_DIST_SQ)
-                {
-                  used_p[pi] = TRUE;
-                  used_q[qi] = TRUE;
-                  inliers++;
-                }
-            }
-
+          gint inliers = count_pose_inliers (probe, enrolled, matches, n_matches, i, j);
           if (inliers > best_inliers)
             best_inliers = inliers;
         }
@@ -593,9 +779,9 @@ fpi_sigfm_frame_serialize (const FpiSigfmFrame *frame)
 
   memcpy (buf, SIGFM_SERIAL_MAGIC, 4);
   guint16 cnt_le = GUINT16_TO_LE (frame->count);
-  guint16 zero = 0;
+  guint16 ver_le = GUINT16_TO_LE (SIGFM_SERIAL_VERSION);
   memcpy (buf + 4, &cnt_le, 2);
-  memcpy (buf + 6, &zero, 2);
+  memcpy (buf + 6, &ver_le, 2);
 
   for (guint16 i = 0; i < frame->count; i++)
     {
@@ -629,7 +815,12 @@ fpi_sigfm_frame_deserialize (const guint8 *data,
     return NULL;
 
   guint16 cnt_le = 0;
+  guint16 ver_le = 0;
   memcpy (&cnt_le, data + 4, 2);
+  memcpy (&ver_le, data + 6, 2);
+  if (GUINT16_FROM_LE (ver_le) != SIGFM_SERIAL_VERSION)
+    return NULL;
+
   guint16 count = GUINT16_FROM_LE (cnt_le);
   if (count > FPI_SIGFM_MAX_KEYPOINTS)
     return NULL;
@@ -651,10 +842,24 @@ fpi_sigfm_frame_deserialize (const guint8 *data,
       memcpy (&y_le, p + 2, 2);
       memcpy (&ang_le, p + 4, 4);
 
-      frame->kps[i].x = (gint16) GUINT16_FROM_LE (x_le);
-      frame->kps[i].y = (gint16) GUINT16_FROM_LE (y_le);
+      guint16 x_raw = GUINT16_FROM_LE (x_le);
+      guint16 y_raw = GUINT16_FROM_LE (y_le);
       guint32 ang_bits = GUINT32_FROM_LE (ang_le);
-      memcpy (&frame->kps[i].angle, &ang_bits, 4);
+      gfloat angle = 0.0f;
+
+      memcpy (&angle, &ang_bits, 4);
+
+      if (x_raw > G_MAXINT16 || y_raw > G_MAXINT16 ||
+          !isfinite (angle) ||
+          fabsf (angle) > (gfloat) G_PI + 1e-3f)
+        {
+          g_free (frame);
+          return NULL;
+        }
+
+      frame->kps[i].x = (gint16) x_raw;
+      frame->kps[i].y = (gint16) y_raw;
+      frame->kps[i].angle = angle;
 
       for (gint d = 0; d < 4; d++)
         {

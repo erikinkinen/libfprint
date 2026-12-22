@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
- * SIGFM (local-feature + rigid 2D geometric consensus) matcher for small sensors
+ * SIGFM (RSD-256 Ridge-Steered Centrosymmetric Descriptor + rigid 2D
+ * orientation-consistent geometric consensus) matcher for small sensors
  * Copyright (C) 2026 Denis Yakovlev
  *
  * This library is free software; you can redistribute it and/or

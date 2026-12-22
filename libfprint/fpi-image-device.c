@@ -461,7 +461,8 @@ fpi_image_device_sigfm_extracted (GObject *source_object, GAsyncResult *res, gpo
       FpPrint *enroll_print;
       fpi_device_get_enroll_data (device, &enroll_print);
 
-      if (print && fpi_print_sigfm_is_duplicate (enroll_print, print, 22))
+      /* Reject unmoved repeat taps while allowing shifted/rotated enroll poses. */
+      if (print && fpi_print_sigfm_is_duplicate (enroll_print, print, 42))
         {
           g_clear_object (&print);
           error = fpi_device_retry_new_msg (FP_DEVICE_RETRY_CENTER_FINGER,
