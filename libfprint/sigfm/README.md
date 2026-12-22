@@ -101,9 +101,14 @@ same-impression protocol discussed and agreed for this benchmark during
 the !530 review, and it is why the numbers are not FVC EER: FVC's own
 protocol scores genuine pairs across genuinely separate impressions.
 
-There is no option to draw gallery and probe crops from two different
-impressions of the same finger; the tool always uses the one representative
-impression described above for both roles.
+To score genuine pairs across separate presses, run `sigfm-bench` itself with
+`--cross-impression`. The last impressions of each finger (one per probe, at
+most half of them) then supply the probes and the others supply the gallery.
+Use this mode for any statement about false rejects, and for any comparison
+between matching methods: a correlation matcher in particular gains from the
+pixels that same-impression crops share. `tests/benchmark-matching.py` keeps
+the same-impression default, since its job is to lock the device path to the
+sweep.
 
 ## Threshold policy
 

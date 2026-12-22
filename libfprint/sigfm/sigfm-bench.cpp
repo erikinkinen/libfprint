@@ -46,6 +46,12 @@
  * this way drops the subject, and a probe that cannot be captured is recorded
  * as a failed capture rather than as a score.
  *
+ * By default gallery and probe windows are cut from one impression, so a
+ * genuine pair shares source pixels. --cross-impression splits the impressions
+ * of a finger instead: the last ones (one per probe, at most half) supply the
+ * probes and the others supply the gallery, so every genuine pair compares two
+ * separate presses of the finger.
+ *
  * Output is a CSV of `is_genuine,score` compatible with wl2776's
  * plot_sigfm_evaluations.py (https://gitlab.com/wl2776/sigfm-eval), plus the
  * optional per-trial TSV (--scores) and replay subset (--export-trials) that
@@ -372,6 +378,7 @@ struct Opts {
     std::string scores;
     std::string export_dir;
     bool dataset_id_given = false;
+    bool cross_impression = false;
     int width = 112, height = 88, scale = 2;
     int stages = 5, probes = 5;
     int max_subjects = 0;    /* 0 = all */
@@ -799,6 +806,8 @@ void usage(const char* argv0)
         "  --seed <n>      RNG seed (default 12345)\n"
         "  --dataset-id <s> dataset label used for identity and in the\n"
         "                  per-trial RNG (default: basename of -i)\n"
+        "  --cross-impression\n"
+        "                  probe with other impressions than the enrolled ones\n"
         "  --scores <file> per-trial score dump, TSV\n"
         "  --export-trials <dir>\n"
         "                  write the replay subset (PGM windows plus\n"
@@ -850,6 +859,8 @@ int main(int argc, char** argv)
             o.dataset_id = need("--dataset-id");
             o.dataset_id_given = true;
         }
+        else if (a == "--cross-impression")
+            o.cross_impression = true;
         else if (a == "--scores")
             o.scores = need("--scores");
         else if (a == "--export-trials")
@@ -885,9 +896,9 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    /* Collect one representative file per subject, and refuse a tree that
-     * hides a second dataset below this one. */
-    std::map<std::string, std::string> by_subject;
+    /* Collect the impressions of each subject, and refuse a tree that hides a
+     * second dataset below this one. */
+    std::map<std::string, std::vector<std::string>> by_subject;
     if (DIR* d = opendir(o.dir.c_str())) {
         std::vector<std::string> names;
         std::string nested;
@@ -922,7 +933,7 @@ int main(int argc, char** argv)
          * machine. */
         std::sort(names.begin(), names.end());
         for (const std::string& n : names)
-            by_subject.emplace(subject_of(n), o.dir + "/" + n);
+            by_subject[subject_of(n)].push_back(o.dir + "/" + n);
     }
     else {
         std::fprintf(stderr, "cannot open %s\n", o.dir.c_str());
@@ -942,14 +953,41 @@ int main(int argc, char** argv)
         if (o.max_subjects && subjects >= o.max_subjects)
             break;
 
-        const Image full = read_pgm(kv.second);
-        if (!full.valid()) {
-            std::fprintf(stderr, "skip (unreadable) %s\n", kv.second.c_str());
-            skipped++;
-            continue;
+        /* The first impression serves both roles, unless the run asks for
+         * genuine pairs across separate presses. */
+        std::vector<std::string> gal_paths = { kv.second.front() };
+        std::vector<std::string> probe_paths = gal_paths;
+
+        if (o.cross_impression) {
+            const size_t n = kv.second.size();
+            const size_t n_probe =
+                std::min(static_cast<size_t>(o.probes), n / 2);
+
+            if (n_probe == 0) {
+                std::fprintf(stderr, "skip (single impression) %s\n",
+                             kv.second.front().c_str());
+                skipped++;
+                continue;
+            }
+            gal_paths.assign(kv.second.begin(), kv.second.end() - n_probe);
+            probe_paths.assign(kv.second.end() - n_probe, kv.second.end());
         }
-        if (full.w < o.width || full.h < o.height) {
-            std::fprintf(stderr, "skip (too small) %s\n", kv.second.c_str());
+
+        std::map<std::string, Image> sources;
+        const char* load_error = nullptr;
+        for (const auto* paths : { &gal_paths, &probe_paths }) {
+            for (const std::string& path : *paths) {
+                const Image& im = sources[path] = read_pgm(path);
+
+                if (!im.valid())
+                    load_error = "unreadable";
+                else if (im.w < o.width || im.h < o.height)
+                    load_error = "too small";
+            }
+        }
+        if (load_error) {
+            std::fprintf(stderr, "skip (%s) %s\n", load_error,
+                         kv.second.front().c_str());
             skipped++;
             continue;
         }
@@ -958,8 +996,9 @@ int main(int argc, char** argv)
         const char* skip_reason = nullptr;
 
         for (int i = 0; i < o.stages; i++) {
-            const Capture c = capture_window(full, o, kv.first, ROLE_GALLERY,
-                                             i);
+            const std::string& path = gal_paths[i % gal_paths.size()];
+            const Capture c = capture_window(sources[path], o, kv.first,
+                                             ROLE_GALLERY, i);
 
             /* A stage the device would keep asking to rescan is an enrolment
              * that never completes, not a low score. */
@@ -969,7 +1008,7 @@ int main(int argc, char** argv)
                                   : "enrolment failed";
                 break;
             }
-            gal.push_back({ c.info, kv.first, kv.second, i, c.draw });
+            gal.push_back({ c.info, kv.first, path, i, c.draw });
         }
 
         /* A gallery that could not be built is an enrolment failure, not a
@@ -978,14 +1017,16 @@ int main(int argc, char** argv)
             for (auto& s : gal)
                 sigfm_free_info(s.info);
             std::fprintf(stderr, "skip (%s) %s\n", skip_reason,
-                         kv.second.c_str());
+                         kv.second.front().c_str());
             skipped++;
             continue;
         }
 
         std::vector<Sample> mine;
         for (int i = 0; i < o.probes; i++) {
-            const Capture c = capture_window(full, o, kv.first, ROLE_PROBE, i);
+            const std::string& path = probe_paths[i % probe_paths.size()];
+            const Capture c = capture_window(sources[path], o, kv.first,
+                                             ROLE_PROBE, i);
 
             if (c.status == CAPTURE_NO_PLACEMENT) {
                 skip_reason = "no interior placement";
@@ -997,7 +1038,7 @@ int main(int argc, char** argv)
              * has to reach the same verdict on the same pixels. */
             if (c.status != CAPTURE_OK)
                 failed_captures++;
-            mine.push_back({ c.info, kv.first, kv.second, i, c.draw });
+            mine.push_back({ c.info, kv.first, path, i, c.draw });
         }
 
         if (skip_reason) {
@@ -1006,7 +1047,7 @@ int main(int argc, char** argv)
             for (auto& s : mine)
                 sigfm_free_info(s.info);
             std::fprintf(stderr, "skip (no interior placement) %s\n",
-                         kv.second.c_str());
+                         kv.second.front().c_str());
             skipped++;
             continue;
         }
@@ -1347,6 +1388,9 @@ int main(int argc, char** argv)
                 "dataset=%s commit=%s\n",
                 o.seed, o.width, o.height, o.scale, o.stages,
                 o.dataset_id.c_str(), SIGFM_BENCH_COMMIT);
+    std::printf("genuine pairs       : %s\n",
+                o.cross_impression ? "separate impressions"
+                                   : "same impression");
     std::printf("subjects            : %d\n", subjects);
     std::printf("window              : %dx%d (upscaled x%d)\n", o.width,
                 o.height, o.scale);
