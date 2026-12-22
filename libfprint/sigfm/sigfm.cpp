@@ -21,7 +21,6 @@
 #include <memory>
 #include <set>
 #include <string>
-#include <tuple>
 #include <utility>
 
 #include <vector>
@@ -58,15 +57,6 @@ struct match {
     cv::Point2i p2;
     match(cv::Point2i ip1, cv::Point2i ip2) : p1{ip1}, p2{ip2} {}
     match() : p1{cv::Point2i(0, 0)}, p2{cv::Point2i(0, 0)} {}
-    bool operator==(const match& right) const
-    {
-        return std::tie(this->p1, this->p2) == std::tie(right.p1, right.p2);
-    }
-    bool operator<(const match& right) const
-    {
-        return std::tie(this->p1.y, this->p1.x, this->p2.y, this->p2.x) <
-               std::tie(right.p1.y, right.p1.x, right.p2.y, right.p2.x);
-    }
 };
 struct angle {
     double cos;
@@ -148,7 +138,6 @@ int sigfm_match_score(SigfmImgInfo* frame, SigfmImgInfo* enrolled)
         std::vector<std::vector<cv::DMatch>> points;
         auto bfm = cv::BFMatcher::create();
         bfm->knnMatch(frame->descriptors, enrolled->descriptors, points, 2);
-        std::set<match> matches_unique;
         std::vector<std::pair<float, match>> candidates;
         int nb_matched = 0;
         for (const auto& pts : points) {
@@ -159,8 +148,7 @@ int sigfm_match_score(SigfmImgInfo* frame, SigfmImgInfo* enrolled)
             if (match_1.distance < distance_match * pts.at(1).distance) {
                 match m{frame->keypoints.at(match_1.queryIdx).pt,
                         enrolled->keypoints.at(match_1.trainIdx).pt};
-                if (matches_unique.insert(m).second)
-                    candidates.emplace_back(match_1.distance, m);
+                candidates.emplace_back(match_1.distance, m);
                 nb_matched++;
             }
         }
@@ -173,12 +161,25 @@ int sigfm_match_score(SigfmImgInfo* frame, SigfmImgInfo* enrolled)
          * make the score non-reproducible across implementations. */
         std::stable_sort(candidates.begin(), candidates.end(),
                          [](const auto& a, const auto& b) { return a.first < b.first; });
-        if (candidates.size() > max_matches)
-            candidates.resize(max_matches);
+
+        /* Use each position in either image for one match only, strongest
+         * match first. Otherwise a few positions that match repeatedly can
+         * add up to a high score between different fingers. */
+        std::set<std::pair<int, int>> used_1, used_2;
         std::vector<match> matches;
-        matches.reserve(candidates.size());
-        for (const auto& c : candidates)
-            matches.push_back(c.second);
+        matches.reserve(std::min(candidates.size(), max_matches));
+        for (const auto& c : candidates) {
+            const match& m = c.second;
+            const std::pair<int, int> pos_1{m.p1.x, m.p1.y};
+            const std::pair<int, int> pos_2{m.p2.x, m.p2.y};
+            if (used_1.count(pos_1) || used_2.count(pos_2))
+                continue;
+            used_1.insert(pos_1);
+            used_2.insert(pos_2);
+            matches.push_back(m);
+            if (matches.size() == max_matches)
+                break;
+        }
 
         std::vector<angle> angles;
         for (std::size_t j = 0; j < matches.size(); j++) {

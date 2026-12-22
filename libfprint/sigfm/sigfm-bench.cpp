@@ -1384,7 +1384,7 @@ int main(int argc, char** argv)
     std::sort(gen_scores.begin(), gen_scores.end());
     std::sort(imp_scores.begin(), imp_scores.end());
 
-    std::printf("matcher=tie+cap176 seed=%u window=%dx%d scale=%d stages=%d "
+    std::printf("matcher=one-to-one+cap176 seed=%u window=%dx%d scale=%d stages=%d "
                 "dataset=%s commit=%s\n",
                 o.seed, o.width, o.height, o.scale, o.stages,
                 o.dataset_id.c_str(), SIGFM_BENCH_COMMIT);
