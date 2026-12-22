@@ -1,5 +1,5 @@
 /*
- * ELAN 04f3:0c5e (firmware 0x3014) match-on-chip protocol
+ * ELAN 04f3:0c5e match-on-chip protocol
  * Copyright (C) 2026 Khatai Huseynzada
  *
  * This library is free software; you can redistribute it and/or
@@ -219,6 +219,7 @@ elan_legacy_parse_ack (const guint8 *reply, gsize len, GError **error)
 
 /* MODE differs between firmware versions, so unlisted ones are refused. */
 static const ElanLegacyFirmware firmwares[] = {
+  { .version = 0x0302, .mode = 0x00 },
   { .version = 0x3014, .mode = 0x03 },
 };
 
