@@ -136,6 +136,7 @@ drivers_info = {
     'synaptics': {},
     'elan': { 'endian_dependent': true },
     'elanmoc': {},
+    'elanmoc_legacy': {},
     'uru4000': { 'helper': ['openssl'] },
     'upektc': {},
     'upeksonly': {},
