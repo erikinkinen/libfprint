@@ -110,6 +110,8 @@ struct _FpDeviceVfs7552
   FpiImageDeviceState     dev_state_next;
   GSource                *state_change_timeout;
   gboolean                background_captured;
+  int                     background_mean;
+  int                     background_variance;
   unsigned char           background[VFS7552_IMAGE_SIZE];
   unsigned char           image[VFS7552_IMAGE_SIZE];
   gint16                 *diff;
@@ -388,6 +390,25 @@ clean_image (FpDeviceVfs7552 *self)
 }
 
 static int
+image_mean (const unsigned char *image)
+{
+  int sum = 0;
+
+  for (int i = 0; i < VFS7552_IMAGE_SIZE; i++)
+    sum += image[i];
+
+  return sum / VFS7552_IMAGE_SIZE;
+}
+
+// A finger makes the image darker and less even. A frame that is brighter and more even than the
+// background means that there was a finger on the sensor when the background was stored.
+static gboolean
+is_better_background (FpDeviceVfs7552 *self, int mean, int variance)
+{
+  return mean > self->background_mean && variance < self->background_variance;
+}
+
+static int
 frame_coverage (FpDeviceVfs7552 *self)
 {
   const int n = COVERAGE_BLOCK_SIZE * COVERAGE_BLOCK_SIZE;
@@ -612,6 +633,7 @@ capture_run_state (FpiSsm *ssm, FpDevice *_dev)
 {
   FpDeviceVfs7552 *self;
   unsigned char *receive_buf;
+  int mean_before;
   int variance_before;
   int variance_after;
 
@@ -678,13 +700,19 @@ capture_run_state (FpiSsm *ssm, FpDevice *_dev)
       break;
 
     case CAPTURE_COMPLETE:
-      // Store the image as a background reference, if the variance is below the finger off threshold.
-      if (!self->background_captured)
+      // Store the image as a background reference, and replace it if a finger was in the way.
+      mean_before = image_mean (self->image);
+      variance_before = fpi_std_sq_dev (self->image, VFS7552_IMAGE_SIZE);
+      if (!self->background_captured || is_better_background (self, mean_before, variance_before))
         {
-          // Calculate the variance of the captured image
-          variance_before = fpi_std_sq_dev (self->image, VFS7552_IMAGE_SIZE);
-          fp_dbg ("variance_before = %d\n", variance_before);
+          fp_dbg ("mean_before = %d, variance_before = %d\n", mean_before, variance_before);
           self->background_captured = TRUE;
+          self->background_mean = mean_before;
+          self->background_variance = variance_before;
+          // Frames compared to the old background are useless
+          self->best_coverage = -1;
+          self->usable_frames = 0;
+          self->empty_frames = 0;
           memcpy (self->background, self->image, VFS7552_IMAGE_SIZE);
           fp_dbg ("background stored");
           fpi_ssm_jump_to_state (ssm, CAPTURE_QUERY_DATA_READY);
