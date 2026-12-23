@@ -33,6 +33,7 @@
 #define FINGER_OFF_VARIANCE_THRESHOLD 100
 #define NOISE_VARIANCE_THRESHOLD 10000
 #define CAPTURE_MAX_FRAMES 4
+#define FINGER_OFF_FRAMES 8
 #define COVERAGE_BLOCK_SIZE 8
 #define COVERAGE_BLOCK_VARIANCE 16
 #define VFS7552_ENROLL_STAGES 8
@@ -113,6 +114,7 @@ struct _FpDeviceVfs7552
   gint16                 *best_diff;
   int                     best_coverage;
   int                     usable_frames;
+  int                     empty_frames;
   gint                    lines_captured;
 
   gboolean                deactivating;
@@ -719,6 +721,11 @@ capture_run_state (FpiSsm *ssm, FpDevice *_dev)
           // If the finger is removed from the sensor, the variance should ideally drop below a certain
           // threshold. Otherwise request a new image and test again.
           if (variance_after < FINGER_OFF_VARIANCE_THRESHOLD)
+            self->empty_frames++;
+          else
+            self->empty_frames = 0;
+
+          if (self->empty_frames >= FINGER_OFF_FRAMES)
             fpi_ssm_mark_completed (ssm);
           else
             fpi_ssm_jump_to_state (ssm, CAPTURE_QUERY_DATA_READY);
@@ -873,6 +880,7 @@ start_report_finger_off (FpDevice *_dev)
   FpiSsm *ssm;
 
   self->loop_running = TRUE;
+  self->empty_frames = 0;
   ssm = fpi_ssm_new (_dev, capture_run_state, CAPTURE_NUM_STATES);
   fpi_ssm_start (ssm, report_finger_off);
 }
