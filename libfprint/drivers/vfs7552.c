@@ -34,6 +34,7 @@
 #define NOISE_VARIANCE_THRESHOLD 10000
 #define CAPTURE_MAX_FRAMES 4
 #define FINGER_OFF_FRAMES 8
+#define DATA_READY_POLL_DELAY 2
 #define COVERAGE_BLOCK_SIZE 8
 #define COVERAGE_BLOCK_VARIANCE 16
 #define VFS7552_ENROLL_STAGES 8
@@ -634,7 +635,7 @@ capture_run_state (FpiSsm *ssm, FpDevice *_dev)
 
       if (receive_buf[0] == vfs7552_is_image_ready_resp_not_ready[0])
         {
-          fpi_ssm_jump_to_state (ssm, CAPTURE_QUERY_DATA_READY);
+          fpi_ssm_jump_to_state_delayed (ssm, CAPTURE_QUERY_DATA_READY, DATA_READY_POLL_DELAY);
         }
       else if (receive_buf[0] == vfs7552_is_image_ready_resp_ready[0])
         {
