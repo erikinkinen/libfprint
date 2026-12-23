@@ -108,6 +108,7 @@ struct _FpDeviceVfs7552
 
   FpiImageDeviceState     dev_state;
   FpiImageDeviceState     dev_state_next;
+  GSource                *state_change_timeout;
   gboolean                background_captured;
   unsigned char           background[VFS7552_IMAGE_SIZE];
   unsigned char           image[VFS7552_IMAGE_SIZE];
@@ -994,6 +995,8 @@ validity_change_state (FpDevice *_dev, void *data)
   self = FPI_DEVICE_VFS7552 (dev);
   FpiImageDeviceState next_state = self->dev_state_next;
 
+  self->state_change_timeout = NULL;
+
   if (self->dev_state == next_state)
     {
       fp_dbg ("already in %d", next_state);
@@ -1062,15 +1065,28 @@ dev_deactivate (FpImageDevice *dev)
 
   self = FPI_DEVICE_VFS7552 (dev);
 
+  g_clear_pointer (&self->state_change_timeout, g_source_destroy);
+
   if (self->loop_running)
-    self->deactivating = TRUE;
+    {
+      self->deactivating = TRUE;
+    }
+  else if (self->dev_state != FPI_IMAGE_DEVICE_STATE_INACTIVE)
+    {
+      // The sensor is still capturing between two states
+      self->deactivating = TRUE;
+      start_deactivation (FP_DEVICE (dev));
+    }
   else
-    fpi_image_device_deactivate_complete (dev, NULL);
+    {
+      fpi_image_device_deactivate_complete (dev, NULL);
+    }
 }
 
 static void
 delayed_change_state (FpDevice *_dev, FpiImageDeviceState state)
 {
+  FpDeviceVfs7552 *self = FPI_DEVICE_VFS7552 (_dev);
   GSource *timeout;
   char *name;
 
@@ -1083,6 +1099,9 @@ delayed_change_state (FpDevice *_dev, FpiImageDeviceState state)
   name = g_strdup_printf ("dev_change_state to %d", state);
   g_source_set_name (timeout, name);
   g_free (name);
+
+  g_clear_pointer (&self->state_change_timeout, g_source_destroy);
+  self->state_change_timeout = timeout;
 }
 
 static void
