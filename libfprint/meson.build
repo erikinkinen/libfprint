@@ -130,6 +130,11 @@ driver_sources = {
         'drivers/synaptics/synaptics.c',
         'drivers/synaptics/bmkt_message.c',
     ),
+    'synatudor' : files(
+        'drivers/synatudor/synatudor.c',
+        'drivers/synatudor/synatudor-pairing.c',
+        'drivers/synatudor/synatudor-tls.c',
+    ),
     'goodixmoc' : files(
         'drivers/goodixmoc/goodix.c',
         'drivers/goodixmoc/goodix_proto.c',
