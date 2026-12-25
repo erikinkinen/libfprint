@@ -325,6 +325,11 @@ usb:v06CBp01A4*
  ID_AUTOSUSPEND=1
  ID_PERSIST=0
 
+# Supported by libfprint driver synatudor
+usb:v06CBp00D8*
+ ID_AUTOSUSPEND=1
+ ID_PERSIST=0
+
 # Supported by libfprint driver upeksonly
 usb:v147Ep2016*
 usb:v147Ep1000*
@@ -451,7 +456,6 @@ usb:v06CBp00BE*
 usb:v06CBp00C7*
 usb:v06CBp00C9*
 usb:v06CBp00CB*
-usb:v06CBp00D8*
 usb:v06CBp00DA*
 usb:v06CBp00DC*
 usb:v06CBp00E4*

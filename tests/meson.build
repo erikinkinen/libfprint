@@ -40,6 +40,7 @@ drivers_tests = {
     'elanmoc': {},
     'elanspi': { 'timeout': 30 },
     'synaptics': {},
+    'synatudor': {},
     'upektc_img': {},
     'upektc_img-tcs1s': {},
     'uru4000-msv2': {},
@@ -323,7 +324,12 @@ if 'virtual_image' in drivers
     ]
 endif
 
+if 'synatudor' in supported_drivers
+    unit_tests += [ 'synatudor' ]
+endif
+
 unit_tests_deps = { 'fpi-assembling' : [cairo_dep] }
+unit_tests_link_with = { 'synatudor' : [libfprint_drivers] }
 
 foreach test_name: unit_tests
     if unit_tests_deps.has_key(test_name)
@@ -355,6 +361,7 @@ foreach test_name: unit_tests
         sources: basename + '.c',
         dependencies: [ libfprint_private_dep ] + extra_deps,
         c_args: common_cflags,
+        link_with: unit_tests_link_with.get(test_name, []),
         link_whole: test_utils,
         install: installed_tests,
         install_dir: installed_tests_execdir,
