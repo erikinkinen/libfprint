@@ -145,7 +145,6 @@ capture_worker (GTask *task, gpointer source, gpointer task_data,
   ElanTouchCondition *condition = NULL;
 
   g_autoptr(GError) error = NULL;
-  const gint64 deadline = g_get_monotonic_time () + 20 * G_USEC_PER_SEC;
   gboolean present = FALSE;
   (void) task_data;
 
@@ -181,18 +180,17 @@ capture_worker (GTask *task, gpointer source, gpointer task_data,
                            "Cannot initialize ELAN touch capture");
       goto fail;
     }
-  while (g_get_monotonic_time () < deadline)
+  /* An idle sensor is not a failed authentication attempt. Keep polling until
+   * a finger arrives or the caller cancels; each USB operation is bounded and
+   * receives the action's cancellable. */
+  while (TRUE)
     {
+      if (g_cancellable_set_error_if_cancelled (cancel, &error))
+        goto fail;
       if (!elan_touch_sensor_finger (&self->sensor, 250, cancel, &present, &error))
         goto fail;
       if (present)
         break;
-    }
-  if (!present)
-    {
-      g_set_error_literal (&error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT,
-                           "No finger placed on ELAN sensor");
-      goto fail;
     }
   for (guint sample = 0; sample < 45; sample++)
     {

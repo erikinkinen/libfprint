@@ -326,6 +326,8 @@ endif
 unit_tests_deps = { 'fpi-assembling' : [cairo_dep] }
 
 if 'elan_touch' in drivers
+    test('elan-touch-idle', python3,
+        args: files('test-elan-touch-idle.py'), suite: ['unit-tests'])
     test('elan-touch-condition', python3,
         args: files('test-elan-touch-condition.py'), suite: ['unit-tests'])
     elan_touch_codec_test = executable('test-elan-touch-print-codec',
