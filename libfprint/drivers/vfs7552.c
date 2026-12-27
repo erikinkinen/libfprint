@@ -30,8 +30,16 @@
 #define VFS7552_IMAGE_CHUNKS (3)
 
 #define CAPTURE_VARIANCE_THRESHOLD 1200
-#define FINGER_OFF_VARIANCE_THRESHOLD 100
-#define NOISE_VARIANCE_THRESHOLD 4000
+#define FINGER_OFF_VARIANCE_THRESHOLD 500
+#define NOISE_VARIANCE_THRESHOLD 10000
+#define CAPTURE_MAX_FRAMES 4
+#define FINGER_OFF_FRAMES 8
+#define BACKGROUND_FRAMES 3
+#define DATA_READY_POLL_DELAY 2
+#define COVERAGE_BLOCK_SIZE 8
+#define COVERAGE_BLOCK_VARIANCE 16
+#define VFS7552_ENROLL_STAGES 8
+#define VFS7552_PPMM 19.685 // about 500 DPI after scaling
 
 /* =================== sync/async USB transfer sequence ==================== */
 
@@ -101,9 +109,18 @@ struct _FpDeviceVfs7552
 
   FpiImageDeviceState     dev_state;
   FpiImageDeviceState     dev_state_next;
+  GSource                *state_change_timeout;
   gboolean                background_captured;
+  int                     background_mean;
+  int                     background_variance;
+  int                     better_frames;
   unsigned char           background[VFS7552_IMAGE_SIZE];
   unsigned char           image[VFS7552_IMAGE_SIZE];
+  gint16                 *diff;
+  gint16                 *best_diff;
+  int                     best_coverage;
+  int                     usable_frames;
+  int                     empty_frames;
   gint                    lines_captured;
 
   gboolean                deactivating;
@@ -350,6 +367,8 @@ clean_image (FpDeviceVfs7552 *self)
 
   for (int i = 0; i < VFS7552_IMAGE_SIZE; i++)
     {
+      self->diff[i] = (gint16) self->background[i] - (gint16) self->image[i];
+
       if (self->background[i] < self->image[i])
         self->image[i] = 0;
       else
@@ -370,6 +389,118 @@ clean_image (FpDeviceVfs7552 *self)
       return -1;
     }
   return 0;
+}
+
+static int
+image_mean (const unsigned char *image)
+{
+  int sum = 0;
+
+  for (int i = 0; i < VFS7552_IMAGE_SIZE; i++)
+    sum += image[i];
+
+  return sum / VFS7552_IMAGE_SIZE;
+}
+
+// A finger makes the image darker and less even. A frame that is brighter and clearly more even than
+// the background means that there was a finger on the sensor when the background was stored.
+static gboolean
+is_better_background (FpDeviceVfs7552 *self, int mean, int variance)
+{
+  return mean > self->background_mean && variance * 8 < self->background_variance * 7;
+}
+
+static int
+frame_coverage (FpDeviceVfs7552 *self)
+{
+  const int n = COVERAGE_BLOCK_SIZE * COVERAGE_BLOCK_SIZE;
+  int covered = 0;
+
+  for (int by = 0; by < VFS7552_IMAGE_HEIGHT; by += COVERAGE_BLOCK_SIZE)
+    {
+      for (int bx = 0; bx < VFS7552_IMAGE_WIDTH; bx += COVERAGE_BLOCK_SIZE)
+        {
+          int sum = 0;
+          int sum_sq = 0;
+
+          for (int y = by; y < by + COVERAGE_BLOCK_SIZE; y++)
+            {
+              for (int x = bx; x < bx + COVERAGE_BLOCK_SIZE; x++)
+                {
+                  int d = self->diff[y * VFS7552_IMAGE_WIDTH + x];
+
+                  sum += d;
+                  sum_sq += d * d;
+                }
+            }
+
+          if (n * sum_sq - sum * sum > COVERAGE_BLOCK_VARIANCE * n * n)
+            covered++;
+        }
+    }
+
+  return covered;
+}
+
+static void
+keep_best_frame (FpDeviceVfs7552 *self)
+{
+  int coverage = frame_coverage (self);
+
+  fp_dbg ("usable frame, coverage %d (best so far %d)", coverage, self->best_coverage);
+
+  if (coverage > self->best_coverage)
+    {
+      self->best_coverage = coverage;
+      memcpy (self->best_diff, self->diff, VFS7552_IMAGE_SIZE * sizeof (gint16));
+    }
+}
+
+static FpImage *
+build_image (FpDeviceVfs7552 *self)
+{
+  const int w = VFS7552_IMAGE_WIDTH;
+  const int h = VFS7552_IMAGE_HEIGHT;
+  int hist[511] = { 0 };
+  int lo = 0;
+  int hi = 510;
+  int count;
+  FpImage *img = fp_image_new (2 * w, 2 * h);
+
+  img->ppmm = VFS7552_PPMM;
+  img->flags = FPI_IMAGE_COLORS_INVERTED;
+
+  // Ignore the most extreme 1% at each end
+  for (int i = 0; i < VFS7552_IMAGE_SIZE; i++)
+    hist[self->best_diff[i] + 255]++;
+  for (count = hist[lo]; count <= VFS7552_IMAGE_SIZE / 100; count += hist[lo])
+    lo++;
+  for (count = hist[hi]; count <= VFS7552_IMAGE_SIZE / 100; count += hist[hi])
+    hi--;
+  lo -= 255;
+  hi -= 255;
+  if (hi <= lo)
+    hi = lo + 1;
+
+  for (int y = 0; y < 2 * h; y++)
+    {
+      int y0 = y / 2;
+      int y1 = CLAMP (y0 + ((y & 1) ? 1 : -1), 0, h - 1);
+
+      for (int x = 0; x < 2 * w; x++)
+        {
+          int x0 = x / 2;
+          int x1 = CLAMP (x0 + ((x & 1) ? 1 : -1), 0, w - 1);
+          int v = 9 * self->best_diff[y0 * w + x0] +
+                  3 * self->best_diff[y0 * w + x1] +
+                  3 * self->best_diff[y1 * w + x0] +
+                  self->best_diff[y1 * w + x1];
+
+          img->data[y * 2 * w + x] = CLAMP ((v - 16 * lo) * 255 / (16 * (hi - lo)), 0, 255);
+        }
+    }
+
+  return img;
 }
 
 static int
@@ -504,6 +635,7 @@ capture_run_state (FpiSsm *ssm, FpDevice *_dev)
 {
   FpDeviceVfs7552 *self;
   unsigned char *receive_buf;
+  int mean_before;
   int variance_before;
   int variance_after;
 
@@ -528,7 +660,7 @@ capture_run_state (FpiSsm *ssm, FpDevice *_dev)
 
       if (receive_buf[0] == vfs7552_is_image_ready_resp_not_ready[0])
         {
-          fpi_ssm_jump_to_state (ssm, CAPTURE_QUERY_DATA_READY);
+          fpi_ssm_jump_to_state_delayed (ssm, CAPTURE_QUERY_DATA_READY, DATA_READY_POLL_DELAY);
         }
       else if (receive_buf[0] == vfs7552_is_image_ready_resp_ready[0])
         {
@@ -538,7 +670,8 @@ capture_run_state (FpiSsm *ssm, FpDevice *_dev)
       else if (receive_buf[0] == vfs7552_is_image_ready_resp_finger_off[0])
         {
           fp_dbg ("finger off response received");
-          if (self->dev_state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF)
+          if (self->dev_state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF ||
+              self->best_coverage < 0)
             {
               reset_state (self);
               fpi_ssm_next_state (ssm);
@@ -569,13 +702,32 @@ capture_run_state (FpiSsm *ssm, FpDevice *_dev)
       break;
 
     case CAPTURE_COMPLETE:
-      // Store the image as a background reference, if the variance is below the finger off threshold.
-      if (!self->background_captured)
+      // Store the image as a background reference, and replace it if a finger was in the way.
+      mean_before = image_mean (self->image);
+      variance_before = fpi_std_sq_dev (self->image, VFS7552_IMAGE_SIZE);
+      if (self->background_captured && is_better_background (self, mean_before, variance_before))
+        self->better_frames++;
+      else
+        self->better_frames = 0;
+
+      // A finger that is landing can look like a better background too, but only for a moment
+      if (self->better_frames > 0 && self->better_frames < BACKGROUND_FRAMES)
         {
-          // Calculate the variance of the captured image
-          variance_before = fpi_std_sq_dev (self->image, VFS7552_IMAGE_SIZE);
-          fp_dbg ("variance_before = %d\n", variance_before);
+          fpi_ssm_jump_to_state (ssm, CAPTURE_QUERY_DATA_READY);
+          break;
+        }
+
+      if (!self->background_captured || self->better_frames >= BACKGROUND_FRAMES)
+        {
+          fp_dbg ("mean_before = %d, variance_before = %d\n", mean_before, variance_before);
           self->background_captured = TRUE;
+          self->background_mean = mean_before;
+          self->background_variance = variance_before;
+          // Frames compared to the old background are useless
+          self->best_coverage = -1;
+          self->usable_frames = 0;
+          self->empty_frames = 0;
+          self->better_frames = 0;
           memcpy (self->background, self->image, VFS7552_IMAGE_SIZE);
           fp_dbg ("background stored");
           fpi_ssm_jump_to_state (ssm, CAPTURE_QUERY_DATA_READY);
@@ -593,15 +745,32 @@ capture_run_state (FpiSsm *ssm, FpDevice *_dev)
           // threshold. Otherwise request a new image and test again. Additionally we want to ensure
           // that we don't capture prints with a way too high noise level (this sometimes happens).
           if (variance_after > CAPTURE_VARIANCE_THRESHOLD && variance_after < NOISE_VARIANCE_THRESHOLD)
-            fpi_ssm_mark_completed (ssm);
+            {
+              keep_best_frame (self);
+              self->usable_frames++;
+
+              // The finger is often still landing in the first frames
+              if (self->dev_state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_ON ||
+                  self->usable_frames >= CAPTURE_MAX_FRAMES)
+                fpi_ssm_mark_completed (ssm);
+              else
+                fpi_ssm_jump_to_state (ssm, CAPTURE_QUERY_DATA_READY);
+            }
           else
-            fpi_ssm_jump_to_state (ssm, CAPTURE_QUERY_DATA_READY);
+            {
+              fpi_ssm_jump_to_state (ssm, CAPTURE_QUERY_DATA_READY);
+            }
         }
       else if (self->dev_state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF)
         {
           // If the finger is removed from the sensor, the variance should ideally drop below a certain
           // threshold. Otherwise request a new image and test again.
           if (variance_after < FINGER_OFF_VARIANCE_THRESHOLD)
+            self->empty_frames++;
+          else
+            self->empty_frames = 0;
+
+          if (self->empty_frames >= FINGER_OFF_FRAMES)
             fpi_ssm_mark_completed (ssm);
           else
             fpi_ssm_jump_to_state (ssm, CAPTURE_QUERY_DATA_READY);
@@ -756,6 +925,8 @@ start_report_finger_off (FpDevice *_dev)
   FpiSsm *ssm;
 
   self->loop_running = TRUE;
+  self->empty_frames = 0;
+  self->better_frames = 0;
   ssm = fpi_ssm_new (_dev, capture_run_state, CAPTURE_NUM_STATES);
   fpi_ssm_start (ssm, report_finger_off);
 }
@@ -771,22 +942,7 @@ capture_complete (FpiSsm *ssm, FpDevice *_dev, GError *error)
 
   if (!self->deactivating && !error)
     {
-      FpImage *img;
-      img = fp_image_new (2 * VFS7552_IMAGE_WIDTH,
-                          2 * VFS7552_IMAGE_HEIGHT);
-      // Scale the image
-      for (int j = 0; j < VFS7552_IMAGE_HEIGHT; j++)
-        {
-          for (int i = 0; i < VFS7552_IMAGE_WIDTH; i++)
-            {
-              int ref = j * VFS7552_IMAGE_WIDTH + i;
-              int ref_new = 4 * j * VFS7552_IMAGE_WIDTH + 2 * i;
-              img->data[ref_new] = self->image[ref];
-              img->data[ref_new + 1] = self->image[ref];
-              img->data[ref_new + 2 * VFS7552_IMAGE_WIDTH] = self->image[ref];
-              img->data[ref_new + 2 * VFS7552_IMAGE_WIDTH + 1] = self->image[ref];
-            }
-        }
+      FpImage *img = build_image (self);
 
       fp_dbg ("Image captured");
       fpi_image_device_image_captured (dev, img);
@@ -806,6 +962,7 @@ start_capture (FpDevice *_dev)
   FpiSsm *ssm;
 
   self->loop_running = TRUE;
+  self->usable_frames = 0;
   ssm = fpi_ssm_new (_dev, capture_run_state, CAPTURE_NUM_STATES);
   fpi_ssm_start (ssm, capture_complete);
 }
@@ -867,6 +1024,8 @@ start_report_finger_on (FpDevice *_dev)
 
   self->deactivating = FALSE;
   self->loop_running = TRUE;
+  self->best_coverage = -1;
+  memset (self->best_diff, 0, VFS7552_IMAGE_SIZE * sizeof (gint16));
   ssm = fpi_ssm_new (_dev, activate_run_state, ACTIVATE_NUM_STATES);
   fpi_ssm_start (ssm, activate_complete);
 }
@@ -879,6 +1038,8 @@ validity_change_state (FpDevice *_dev, void *data)
 
   self = FPI_DEVICE_VFS7552 (dev);
   FpiImageDeviceState next_state = self->dev_state_next;
+
+  self->state_change_timeout = NULL;
 
   if (self->dev_state == next_state)
     {
@@ -948,15 +1109,28 @@ dev_deactivate (FpImageDevice *dev)
 
   self = FPI_DEVICE_VFS7552 (dev);
 
+  g_clear_pointer (&self->state_change_timeout, g_source_destroy);
+
   if (self->loop_running)
-    self->deactivating = TRUE;
+    {
+      self->deactivating = TRUE;
+    }
+  else if (self->dev_state != FPI_IMAGE_DEVICE_STATE_INACTIVE)
+    {
+      // The sensor is still capturing between two states
+      self->deactivating = TRUE;
+      start_deactivation (FP_DEVICE (dev));
+    }
   else
-    fpi_image_device_deactivate_complete (dev, NULL);
+    {
+      fpi_image_device_deactivate_complete (dev, NULL);
+    }
 }
 
 static void
 delayed_change_state (FpDevice *_dev, FpiImageDeviceState state)
 {
+  FpDeviceVfs7552 *self = FPI_DEVICE_VFS7552 (_dev);
   GSource *timeout;
   char *name;
 
@@ -969,6 +1143,9 @@ delayed_change_state (FpDevice *_dev, FpiImageDeviceState state)
   name = g_strdup_printf ("dev_change_state to %d", state);
   g_source_set_name (timeout, name);
   g_free (name);
+
+  g_clear_pointer (&self->state_change_timeout, g_source_destroy);
+  self->state_change_timeout = timeout;
 }
 
 static void
@@ -1045,6 +1222,19 @@ static const FpIdEntry id_table[] = {
 static void
 fpi_device_vfs7552_init (FpDeviceVfs7552 *self)
 {
+  self->diff = g_new0 (gint16, VFS7552_IMAGE_SIZE);
+  self->best_diff = g_new0 (gint16, VFS7552_IMAGE_SIZE);
+}
+
+static void
+fpi_device_vfs7552_finalize (GObject *object)
+{
+  FpDeviceVfs7552 *self = FPI_DEVICE_VFS7552 (object);
+
+  g_clear_pointer (&self->diff, g_free);
+  g_clear_pointer (&self->best_diff, g_free);
+
+  G_OBJECT_CLASS (fpi_device_vfs7552_parent_class)->finalize (object);
 }
 
 static void
@@ -1053,11 +1243,14 @@ fpi_device_vfs7552_class_init (FpDeviceVfs7552Class *klass)
   FpDeviceClass *dev_class = FP_DEVICE_CLASS (klass);
   FpImageDeviceClass *img_class = FP_IMAGE_DEVICE_CLASS (klass);
 
+  G_OBJECT_CLASS (klass)->finalize = fpi_device_vfs7552_finalize;
+
   dev_class->id = "vfs7552";
   dev_class->full_name = "Validity VFS7552";
   dev_class->type = FP_DEVICE_TYPE_USB;
   dev_class->id_table = id_table;
   dev_class->scan_type = FP_SCAN_TYPE_PRESS;
+  dev_class->nr_enroll_stages = VFS7552_ENROLL_STAGES;
 
   img_class->img_close = dev_close;
   img_class->deactivate = dev_deactivate;
