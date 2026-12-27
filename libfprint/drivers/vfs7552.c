@@ -34,6 +34,7 @@
 #define NOISE_VARIANCE_THRESHOLD 10000
 #define CAPTURE_MAX_FRAMES 4
 #define FINGER_OFF_FRAMES 8
+#define BACKGROUND_FRAMES 3
 #define DATA_READY_POLL_DELAY 2
 #define COVERAGE_BLOCK_SIZE 8
 #define COVERAGE_BLOCK_VARIANCE 16
@@ -112,6 +113,7 @@ struct _FpDeviceVfs7552
   gboolean                background_captured;
   int                     background_mean;
   int                     background_variance;
+  int                     better_frames;
   unsigned char           background[VFS7552_IMAGE_SIZE];
   unsigned char           image[VFS7552_IMAGE_SIZE];
   gint16                 *diff;
@@ -400,12 +402,12 @@ image_mean (const unsigned char *image)
   return sum / VFS7552_IMAGE_SIZE;
 }
 
-// A finger makes the image darker and less even. A frame that is brighter and more even than the
-// background means that there was a finger on the sensor when the background was stored.
+// A finger makes the image darker and less even. A frame that is brighter and clearly more even than
+// the background means that there was a finger on the sensor when the background was stored.
 static gboolean
 is_better_background (FpDeviceVfs7552 *self, int mean, int variance)
 {
-  return mean > self->background_mean && variance < self->background_variance;
+  return mean > self->background_mean && variance * 8 < self->background_variance * 7;
 }
 
 static int
@@ -703,7 +705,19 @@ capture_run_state (FpiSsm *ssm, FpDevice *_dev)
       // Store the image as a background reference, and replace it if a finger was in the way.
       mean_before = image_mean (self->image);
       variance_before = fpi_std_sq_dev (self->image, VFS7552_IMAGE_SIZE);
-      if (!self->background_captured || is_better_background (self, mean_before, variance_before))
+      if (self->background_captured && is_better_background (self, mean_before, variance_before))
+        self->better_frames++;
+      else
+        self->better_frames = 0;
+
+      // A finger that is landing can look like a better background too, but only for a moment
+      if (self->better_frames > 0 && self->better_frames < BACKGROUND_FRAMES)
+        {
+          fpi_ssm_jump_to_state (ssm, CAPTURE_QUERY_DATA_READY);
+          break;
+        }
+
+      if (!self->background_captured || self->better_frames >= BACKGROUND_FRAMES)
         {
           fp_dbg ("mean_before = %d, variance_before = %d\n", mean_before, variance_before);
           self->background_captured = TRUE;
@@ -713,6 +727,7 @@ capture_run_state (FpiSsm *ssm, FpDevice *_dev)
           self->best_coverage = -1;
           self->usable_frames = 0;
           self->empty_frames = 0;
+          self->better_frames = 0;
           memcpy (self->background, self->image, VFS7552_IMAGE_SIZE);
           fp_dbg ("background stored");
           fpi_ssm_jump_to_state (ssm, CAPTURE_QUERY_DATA_READY);
@@ -911,6 +926,7 @@ start_report_finger_off (FpDevice *_dev)
 
   self->loop_running = TRUE;
   self->empty_frames = 0;
+  self->better_frames = 0;
   ssm = fpi_ssm_new (_dev, capture_run_state, CAPTURE_NUM_STATES);
   fpi_ssm_start (ssm, report_finger_off);
 }
