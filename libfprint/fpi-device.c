@@ -521,6 +521,10 @@ fpi_device_get_udev_data (FpDevice *device, FpiDeviceUdevSubtypeFlags subtype)
     case FPI_DEVICE_UDEV_SUBTYPE_SPIDEV:
       return priv->udev_data.spidev_path;
 
+    case FPI_DEVICE_UDEV_SUBTYPE_SPI_MISC:
+      /* Named misc drivers already know their fixed device path. */
+      return NULL;
+
     default:
       g_return_val_if_reached (NULL);
       return NULL;

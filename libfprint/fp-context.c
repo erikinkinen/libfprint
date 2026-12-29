@@ -28,6 +28,7 @@
 #include <config.h>
 
 #ifdef HAVE_UDEV
+#include "fpi-misc.h"
 #include <gudev/gudev.h>
 #endif
 
@@ -480,6 +481,8 @@ fp_context_enumerate (FpContext *context)
     g_autoptr(GList) spidev_devices = g_udev_client_query_by_subsystem (udev_client, "spidev");
     g_autoptr(GList) hidraw_devices = g_udev_client_query_by_subsystem (udev_client, "hidraw");
 
+    g_autoptr(GHashTable) claimed_misc = g_hash_table_new (g_str_hash, g_str_equal);
+
     /* for each potential driver, try to match all requested resources. */
     for (i = 0; i < priv->drivers->len; i++)
       {
@@ -530,6 +533,10 @@ fp_context_enumerate (FpContext *context)
                 if (matched_hidraw == NULL)
                   continue;
               }
+            if ((entry->udev_types & FPI_DEVICE_UDEV_SUBTYPE_SPI_MISC) &&
+                !fpi_claim_spi_misc (udev_client, claimed_misc, entry))
+              continue;
+
             priv->pending_devices++;
             g_async_initable_new_async (driver,
                                         G_PRIORITY_LOW,

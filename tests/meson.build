@@ -470,3 +470,18 @@ if valgrind.found() and libfprint_sanitizers.length() == 0
             'LIBFPRINT_TEST_WRAPPER=' + ' '.join(libfprint_wrapper),
         ])
 endif
+
+if 'ft9362' in drivers
+    ft9362_test = executable('test-ft9362', 'test-ft9362.c',
+        objects: libfprint.extract_all_objects(recursive: false),
+        dependencies: [libfprint_private_dep, mathlib_dep],
+        link_with: libfprint_drivers,
+        link_args: ['-Wl,--wrap=open,--wrap=open64,--wrap=close,--wrap=read,--wrap=ioctl'],
+        install: false)
+    test('ft9362', ft9362_test, suite: ['unit-tests'], env: envs)
+
+    sam7_test = executable('test-sam7', '../libfprint/drivers/sam7/test_auth.c',
+        include_directories: sam7_headers,
+        dependencies: [glib_dep, mathlib_dep], link_with: sam7_libs, install: false)
+    test('sam7', sam7_test, suite: ['unit-tests'], timeout: 180)
+endif

@@ -69,6 +69,13 @@ insert_drivers (GList **usb_list, GList **spi_list)
             {
               char *key;
 
+              if (entry->udev_types & FPI_DEVICE_UDEV_SUBTYPE_SPI_MISC)
+                {
+                  *spi_list = g_list_prepend (*spi_list,
+                                              g_strdup_printf ("%s | - | %s\n", entry->spi_driver, cls->full_name));
+                  continue;
+                }
+
               /* Need SPI device */
               if ((entry->udev_types & FPI_DEVICE_UDEV_SUBTYPE_SPIDEV) == 0)
                 continue;
@@ -138,7 +145,7 @@ main (int argc, char **argv)
   g_print ("\n");
   g_print ("The ACPI ID represents the SPI interface. Some sensors are also connected to a HID device (Human Input Device) for side-channel requests such as resets.\n");
   g_print ("\n");
-  g_print ("ACPI ID | HID ID | Driver\n");
+  g_print ("ACPI ID or Linux SPI driver | HID ID | Driver\n");
   g_print ("------------ | ------------ | ------------\n");
 
   spi_list = g_list_sort (spi_list, (GCompareFunc) g_strcmp0);

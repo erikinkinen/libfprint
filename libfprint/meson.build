@@ -121,6 +121,7 @@ driver_sources = {
     'vfs0050' : files('drivers/vfs0050.c'),
     'elan' : files('drivers/elan.c'),
     'elanmoc' : files('drivers/elanmoc/elanmoc.c'),
+    'ft9362' : files('drivers/ft9362.c'),
     'elanspi' : files('drivers/elanspi.c'),
     'nb1010' : files('drivers/nb1010.c'),
     'virtual_image' : files('drivers/virtual-image.c'),
@@ -250,11 +251,30 @@ libfprint_private = static_library('fprint-private',
     link_with: libnbis,
     install: false)
 
+# Keep the matcher's floating-point requirements local to its objects.
+sam7_libs = []
+if 'ft9362' in drivers
+    sam7_headers = include_directories('drivers/sam7/include',
+        'drivers/sam7/sam7-brisk/libfprint/drivers')
+    sam7_libs += [static_library('ft9362-brisk',
+        'drivers/sam7/auth.c',
+        'drivers/sam7/auth_profiles.c',
+        'drivers/sam7/fw9369_grayscale.c',
+        'drivers/sam7/capture.c',
+        'drivers/sam7/sam7-brisk/libfprint/matchers/brisk/brisk.c',
+        'drivers/sam7/sam7-brisk/libfprint/drivers/fte3600-brisk.c',
+        include_directories: sam7_headers,
+        dependencies: [glib_dep, mathlib_dep],
+        c_args: ['-DFTE3600_ENABLE_PERSONAL_AUTH=1', '-fno-fast-math',
+                 '-ffp-contract=off', '-fexcess-precision=standard', '-frounding-math'],
+        install: false)]
+endif
+
 libfprint_drivers = static_library('fprint-drivers',
     sources: drivers_sources,
     c_args: drivers_cflags,
     dependencies: deps,
-    link_with: libfprint_private,
+    link_with: [libfprint_private] + sam7_libs,
     install: false)
 
 mapfile = files('libfprint.ver')[0]
