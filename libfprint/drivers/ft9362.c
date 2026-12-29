@@ -94,7 +94,8 @@ free_acquisition (Acquisition *acq)
 typedef struct
 {
   FpFingerStatusFlags status;
-  gboolean progress, retry;
+  gboolean progress;
+  FpDeviceRetry retry;
   guint completed;
 } Event;
 
@@ -113,7 +114,7 @@ dispatch (gpointer data)
       fpi_device_report_finger_status (dev, event->status);
       if (event->progress)
         fpi_device_enroll_progress (dev, event->completed, NULL,
-                                    event->retry ? fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER) : NULL);
+                                    event->retry ? fpi_device_retry_new (event->retry) : NULL);
       g_free (event);
     }
   return G_SOURCE_REMOVE;
@@ -155,12 +156,10 @@ read_frame (GTask *task, GError **error)
 }
 
 static gboolean
-calibrate (GTask *task, Fte3600AuthIdentity *identity, GError **error)
+get_identity (GTask *task, Fte3600AuthIdentity *identity, GError **error)
 {
   FpiDeviceFt9362 *self = g_task_get_source_object (task);
-  Acquisition *acq = g_task_get_task_data (task);
   struct ft9362_info info = { 0 };
-  guint total = 0;
 
   if (ioctl (self->fd, FT9362_IOC_GET_INFO, &info) < 0)
     {
@@ -174,21 +173,6 @@ calibrate (GTask *task, Fte3600AuthIdentity *identity, GError **error)
       return FALSE;
     }
 
-  for (guint n = 0; n < CALIBRATION_FRAMES; n++)
-    {
-      if (!read_frame (task, error))
-        return FALSE;
-      for (guint i = 0; i < FT9362_FRAME_SIZE; i++)
-        acq->reference[i] += acq->frame[i];
-    }
-  for (guint i = 0; i < FT9362_FRAME_SIZE; i++)
-    total += acq->reference[i] / CALIBRATION_FRAMES;
-  if (total < 1440 * FT9362_FRAME_SIZE || total > 3280 * FT9362_FRAME_SIZE)
-    {
-      *error = io_error (EIO);
-      return FALSE;
-    }
-
   /* Same raw-ID to profile mapping as the upstream device_session.c. */
   const struct fte3600_device_status status = {
     .state = FTE3600_DEVICE_IDLE, .error = FTE3600_DEVICE_OK,
@@ -199,8 +183,16 @@ calibrate (GTask *task, Fte3600AuthIdentity *identity, GError **error)
   return fte3600_auth_identity_from_status (&status, identity, error);
 }
 
-static gboolean
-transition_seen (Acquisition *acq, gboolean press)
+typedef enum
+{
+  SURFACE_CLEAR,
+  SURFACE_PRESSED,
+  SURFACE_BRIGHTER,
+  SURFACE_UNSTABLE,
+} Surface;
+
+static Surface
+surface_state (Acquisition *acq, gint frames)
 {
   const gint count = (FT9362_WIDTH - 6) * (FT9362_HEIGHT - 4);
   gint64 sum = 0, squares = 0, variance;
@@ -209,38 +201,126 @@ transition_seen (Acquisition *acq, gboolean press)
     for (guint x = 3; x < FT9362_WIDTH - 3; x++)
       {
         guint i = y * FT9362_WIDTH + x;
-        gint diff = (acq->reference[i] + CALIBRATION_FRAMES / 2) / CALIBRATION_FRAMES -
-                    acq->frame[i];
+        gint diff = (acq->reference[i] + frames / 2) / frames - acq->frame[i];
         sum += diff;
         squares += diff * diff;
       }
   variance = count * squares - sum * sum;
-  if (press)
-    return sum > count * 160 && variance > (gint64) count * count * 24 * 24;
+  if (sum > count * 160 && variance > (gint64) count * count * 24 * 24)
+    return SURFACE_PRESSED;
+  if (sum <= -count * 96)
+    return SURFACE_BRIGHTER;
+  /* Variance of a noisy exposure minus an n-frame average scales as
+   * 1 + 1/n. Normalize the shorter calibration windows to four frames.
+   * For a complete reference the release limit remains exactly 20. */
+  if (ABS (sum) < count * 96 &&
+      variance * frames * (CALIBRATION_FRAMES + 1) <
+      (gint64) count * count * 20 * 20 * (frames + 1) * CALIBRATION_FRAMES)
+    return SURFACE_CLEAR;
+  return SURFACE_UNSTABLE;
+}
 
-  return ABS (sum) < count * 96 && variance < (gint64) count * count * 20 * 20;
+/* fprintd announces a successful duplicate check before starting enrollment.
+ * A quick second press can overlap our next four background exposures. Never
+ * average a transition into the reference or count it as a new contact. */
+static gboolean
+read_reference (GTask *task, GError **error)
+{
+  Acquisition *acq = g_task_get_task_data (task);
+  gboolean covered = FALSE;
+  guint total = 0, frames = 0;
+
+  while (frames < CALIBRATION_FRAMES)
+    {
+      if (!read_frame (task, error))
+        return FALSE;
+      if (frames)
+        {
+          Surface state = surface_state (acq, frames);
+
+          /* A first exposure can already have partial contact. Detect
+           * the lift relative to the darker press, then start afresh. */
+          if (covered && state != SURFACE_BRIGHTER)
+            {
+              g_usleep (POLL_MS * 1000);
+              continue;
+            }
+          covered = state == SURFACE_PRESSED;
+          if (covered)
+            {
+              notify (task, (Event) { .status = FP_FINGER_STATUS_PRESENT,
+                                      .progress = acq->action == FPI_DEVICE_ACTION_ENROLL,
+                                      .retry = FP_DEVICE_RETRY_REMOVE_FINGER });
+            }
+          if (state == SURFACE_UNSTABLE)
+            g_usleep (POLL_MS * 1000);
+          if (state != SURFACE_CLEAR)
+            frames = 0;
+        }
+      if (!frames)
+        memcpy (acq->reference, acq->frame, FT9362_FRAME_BYTES);
+      else
+        for (guint i = 0; i < FT9362_FRAME_SIZE; i++)
+          acq->reference[i] += acq->frame[i];
+      frames++;
+    }
+  for (guint i = 0; i < FT9362_FRAME_SIZE; i++)
+    total += acq->reference[i] / CALIBRATION_FRAMES;
+  if (total < 1440 * FT9362_FRAME_SIZE || total > 3280 * FT9362_FRAME_SIZE)
+    {
+      *error = io_error (EIO);
+      return FALSE;
+    }
+
+  return TRUE;
 }
 
 static gboolean
-wait_for (GTask *task, gboolean press, GError **error)
+wait_for_contact (GTask *task, gboolean first, GError **error)
 {
   Acquisition *acq = g_task_get_task_data (task);
-  guint consecutive = 0, target = press ? PRESS_FRAMES : LIFT_FRAMES;
+  guint pressed = 0, lifted = 0, brighter = 0;
 
-  notify (task, (Event) { .status = press ? FP_FINGER_STATUS_NEEDED : FP_FINGER_STATUS_PRESENT });
-  while (consecutive < target)
+  notify (task, (Event) { .status = FP_FINGER_STATUS_NEEDED });
+  while (lifted < LIFT_FRAMES)
     {
+      Surface state;
+
       g_usleep (POLL_MS * 1000);
       if (!read_frame (task, error))
         return FALSE;
-      consecutive = transition_seen (acq, press) ? consecutive + 1 : 0;
-      if (press && consecutive == target - 1)
-        memcpy (acq->pressed, acq->frame, FT9362_FRAME_BYTES);
-    }
-  if (press)
-    for (guint i = 0; i < FT9362_FRAME_SIZE; i++)
-      acq->pressed[i] += acq->frame[i];
+      state = surface_state (acq, CALIBRATION_FRAMES);
 
+      /* A finger covering all four exposures can itself look stable.
+       * On release the clear surface is brighter than that reference.
+       * Discard any partial contact and require a fresh press and lift. */
+      brighter = state == SURFACE_BRIGHTER ? brighter + 1 : 0;
+      if (first && brighter == LIFT_FRAMES)
+        {
+          if (!read_reference (task, error))
+            return FALSE;
+          pressed = lifted = brighter = 0;
+          notify (task, (Event) { .status = FP_FINGER_STATUS_NEEDED });
+          continue;
+        }
+
+      if (pressed == PRESS_FRAMES)
+        {
+          lifted = state == SURFACE_CLEAR ? lifted + 1 : 0;
+          continue;
+        }
+      pressed = state == SURFACE_PRESSED ? pressed + 1 : 0;
+      if (pressed == PRESS_FRAMES - 1)
+        memcpy (acq->pressed, acq->frame, FT9362_FRAME_BYTES);
+      if (pressed == PRESS_FRAMES)
+        {
+          for (guint i = 0; i < FT9362_FRAME_SIZE; i++)
+            acq->pressed[i] += acq->frame[i];
+          notify (task, (Event) { .status = FP_FINGER_STATUS_PRESENT });
+        }
+    }
+
+  notify (task, (Event) { .status = FP_FINGER_STATUS_NONE });
   return TRUE;
 }
 
@@ -297,7 +377,7 @@ acquire (GTask *task, GCancellable *cancel, GError **error)
   g_autoptr(GPtrArray) gallery = g_ptr_array_new_with_free_func ((GDestroyNotify) fte3600_auth_template_free);
   g_autoptr(Fte3600AuthEnrollment) enrollment = NULL;
 
-  if (!calibrate (task, &identity, error))
+  if (!get_identity (task, &identity, error) || !read_reference (task, error))
     return FALSE;
   for (guint i = 0; i < acq->templates->len; i++)
     {
@@ -320,9 +400,9 @@ acquire (GTask *task, GCancellable *cancel, GError **error)
         return FALSE;
     }
 
-  for (;;)
+  for (gboolean first = TRUE; ; first = FALSE)
     {
-      if (!wait_for (task, TRUE, error) || !wait_for (task, FALSE, error))
+      if (!wait_for_contact (task, first, error))
         return FALSE;
       if (!grayscale (acq))
         {
@@ -338,7 +418,8 @@ acquire (GTask *task, GCancellable *cancel, GError **error)
       if (!accepted && !retryable (*error))
         return FALSE;
       g_clear_error (error);
-      notify (task, (Event) { .progress = TRUE, .completed = count, .retry = !accepted });
+      notify (task, (Event) { .progress = TRUE, .completed = count,
+                              .retry = accepted ? 0 : FP_DEVICE_RETRY_CENTER_FINGER });
       if (count == FTE3600_AUTH_ENROLL_SAMPLES)
         {
           g_autoptr(Fte3600AuthTemplate) print = fte3600_auth_enrollment_finish (enrollment, error);

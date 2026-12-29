@@ -71,9 +71,12 @@ test_discovery (void)
 }
 
 #define FD 6789
-static guint reads, starts, stops, opens, closes;
+static guint reads, touches, retries, starts, stops, opens, closes;
 static gboolean powered;
-static enum { NORMAL, BAD_ID, BAD_SIZE, SHORT_FRAME, NOISE, OTHER, BAD_STOP, BAD_REFERENCE } mode;
+static enum {
+  NORMAL, BAD_ID, BAD_SIZE, SHORT_FRAME, NOISE, OTHER, BAD_STOP, BAD_REFERENCE,
+  EARLY_TOUCH, START_COVERED, HOLD_DURING_CALIBRATION, PARTIAL_TOUCH, EMPTY_NOISE
+} mode;
 int __wrap_open (const char *name, int flags, ...);
 int __wrap_open64 (const char *name, int flags, ...) __attribute__((alias ("__wrap_open")));
 int __wrap_close (int fd);
@@ -113,6 +116,7 @@ __wrap_ioctl (int fd, unsigned long request, ...)
       g_assert_false (powered);
       powered = TRUE;
       reads = 0;
+      touches = 0;
       starts++;
       return 0;
     case FT9362_IOC_GET_INFO:
@@ -148,7 +152,9 @@ __wrap_read (int fd, void *buf, size_t count)
 {
   guint16 *frame = buf;
   guint8 field[FT9362_FRAME_SIZE];
-  gboolean pressed;
+  guint first_press = (mode == EARLY_TOUCH || mode == START_COVERED || mode == PARTIAL_TOUCH) ? 13 : 5;
+  gboolean pressed = FALSE;
+  guint sample = 8;
 
   g_assert_cmpint (fd, ==, FD);
   g_assert_true (powered);
@@ -156,11 +162,34 @@ __wrap_read (int fd, void *buf, size_t count)
   reads++;
   if (mode == SHORT_FRAME && reads == 5)
     return count - 1;
-  pressed = reads > 4 && ((reads - 5) % 6 < 3);
+  /* Bound the number of frames instead of timing the matcher under QEMU. */
+  if (reads > 64)
+    {
+      errno = ETIMEDOUT;
+      return -1;
+    }
+  if (mode == HOLD_DURING_CALIBRATION)
+    pressed = reads > 1;
+  else if (mode == START_COVERED && reads <= 4)
+    pressed = TRUE;
+  else if (mode == PARTIAL_TOUCH && reads >= 2 && reads <= 4)
+    pressed = TRUE;
+  else if (mode == EARLY_TOUCH && (reads == 3 || reads == 4))
+    pressed = TRUE;
+  else if (reads >= first_press)
+    {
+      guint offset = reads - first_press;
+
+      if (!query)
+        sample = offset / 6;
+      pressed = offset % 6 < 3 && (query || sample < 8);
+      if (pressed && offset % 6 == 2)
+        touches++;
+    }
   if (pressed)
     fte3600_auth_test_image (field, FT9362_WIDTH, FT9362_HEIGHT,
                              mode == OTHER ? FTE3600_AUTH_TEST_OTHER_SEED : FTE3600_AUTH_TEST_SEED,
-                             query ? 8 : (reads - 5) / 6);
+                             sample);
   for (int y = 0; y < FT9362_HEIGHT; y++)
     for (int x = 0; x < FT9362_WIDTH; x++)
       {
@@ -168,7 +197,11 @@ __wrap_read (int fd, void *buf, size_t count)
         int base = mode == BAD_REFERENCE ? 4000 : 2350 + x % 9 - y % 8;
         int signal = 0;
 
-        if (mode == NOISE && reads > 4)
+        if (mode == PARTIAL_TOUCH && reads == 1)
+          signal = 80 + ((x + y) % 2 ? 40 : -40);
+        else if (mode == EMPTY_NOISE && !pressed)
+          signal = (reads + x + y) % 2 ? 12 : -12;
+        else if (mode == NOISE && reads > 4)
           signal = (reads == 5) ? (480 + 2 * (128 - field[i])) : (reads == 6 ? 1 : 550);
         else if (pressed)
           signal = 480 + 2 * (128 - field[i]);
@@ -245,11 +278,97 @@ match_cb (FpDevice *dev, FpPrint *match, FpPrint *scan, gpointer data, GError *e
 }
 
 static void
+cancel_on_retry (FpDevice *dev, gint complete, FpPrint *print, gpointer data, GError *error)
+{
+  g_assert_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_REMOVE_FINGER);
+  g_assert_cmpint (complete, ==, 0);
+  g_assert_null (print);
+  g_cancellable_cancel (data);
+}
+
+static void
+test_calibration (void)
+{
+  g_autoptr(FpDevice) dev = g_object_new (fpi_device_ft9362_get_type (), NULL);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GCancellable) token = g_cancellable_new ();
+  const int fixtures[] = { START_COVERED, PARTIAL_TOUCH, EMPTY_NOISE };
+
+  g_assert_true (fp_device_open_sync (dev, NULL, &error));
+  g_assert_no_error (error);
+  mode = HOLD_DURING_CALIBRATION;
+  g_assert_null (fp_device_enroll_sync (dev, fp_print_new (dev), token, cancel_on_retry, token, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_clear_error (&error);
+  g_assert_false (powered);
+  for (guint i = 0; i < G_N_ELEMENTS (fixtures); i++)
+    {
+      mode = fixtures[i];
+      g_autoptr(FpImage) image = fp_device_capture_sync (dev, TRUE, NULL, &error);
+      g_assert_no_error (error);
+      g_assert_nonnull (image);
+      g_assert_cmpuint (touches, ==, 1);
+      g_assert_false (powered);
+    }
+  g_assert_true (fp_device_close_sync (dev, NULL, &error));
+  g_assert_no_error (error);
+  g_assert_cmpuint (starts, ==, stops);
+  g_assert_cmpuint (opens, ==, closes);
+}
+
+static void
 progress (FpDevice *dev, gint complete, FpPrint *print, gpointer data, GError *error)
 {
-  g_assert_no_error (error);
   g_assert_null (print);
+  if (mode == EARLY_TOUCH && error)
+    {
+      g_assert_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_REMOVE_FINGER);
+      g_assert_cmpint (complete, ==, 0);
+      g_assert_cmpint (*(int *) data, ==, 0);
+      retries++;
+      return;
+    }
+  g_assert_no_error (error);
   g_assert_cmpint (complete, ==, ++*(int *) data);
+}
+
+static void
+test_enroll_after_identify (void)
+{
+  g_autoptr(FpDevice) dev = g_object_new (fpi_device_ft9362_get_type (), NULL);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GPtrArray) gallery = g_ptr_array_new ();
+  g_autoptr(FpPrint) identified = NULL;
+  g_autoptr(FpPrint) scanned = NULL;
+  g_autoptr(FpPrint) enrolled = NULL;
+  int count = 0;
+
+  mode = NORMAL;
+  query = TRUE;
+  g_assert_true (fp_device_open_sync (dev, NULL, &error));
+  g_assert_no_error (error);
+  /* fprintd checks for duplicates even on the first enrollment. */
+  g_assert_true (fp_device_identify_sync (dev, gallery, NULL, NULL, NULL, &identified, &scanned, &error));
+  g_assert_no_error (error);
+  g_assert_null (identified);
+  g_assert_nonnull (scanned);
+  g_assert_cmpuint (touches, ==, 1);
+  g_assert_false (powered);
+
+  mode = EARLY_TOUCH;
+  retries = 0;
+  query = FALSE;
+  enrolled = fp_device_enroll_sync (dev, fp_print_new (dev), NULL, progress, &count, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (enrolled);
+  g_assert_cmpuint (retries, ==, 1);
+  g_assert_cmpuint (touches, ==, 8);
+  g_assert_cmpint (count, ==, 8);
+  g_assert_false (powered);
+  g_assert_true (fp_device_close_sync (dev, NULL, &error));
+  g_assert_no_error (error);
+  g_assert_cmpuint (starts, ==, stops);
+  g_assert_cmpuint (opens, ==, closes);
 }
 
 static void
@@ -340,6 +459,8 @@ main (int argc, char **argv)
   g_test_init (&argc, &argv, NULL);
   g_test_add_func ("/ft9362/discovery", test_discovery);
   g_test_add_func ("/ft9362/transport", test_transport);
+  g_test_add_func ("/ft9362/calibration", test_calibration);
+  g_test_add_func ("/ft9362/enroll-after-identify", test_enroll_after_identify);
   g_test_add_func ("/ft9362/match", test_match);
   return g_test_run ();
 }
