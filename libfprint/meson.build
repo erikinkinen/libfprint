@@ -139,6 +139,11 @@ driver_sources = {
     'focaltech_moc' : files('drivers/focaltech_moc/focaltech_moc.c'),
     'mafpmoc' : files('drivers/mafpmoc/mafpmoc.c'),
     'secugen' : files('drivers/secugen.c'),
+    'gx533c' : files(
+        'drivers/gx533c/gx533c.c',
+        'drivers/gx533c/gx_core.c',
+        'drivers/gx533c/gx_alg.c',
+    ),
 }
 
 helper_sources = {
